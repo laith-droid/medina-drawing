@@ -1,0 +1,68 @@
+# Where code goes once it is trusted:
+#   pull request  -> preview  (one page per PR, removed when the PR closes)
+#   merge/push to master -> staging
+#   tag vX.Y.Z -> production + GitHub: see publish.yml (needs the Opus release verdict)
+# Runs from master's copy of this file (pull_request_target), so a PR cannot
+# change how it is deployed. Deploys only send the built HTML; the receiving
+# side accepts nothing else.
+name: deploy
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, closed]
+  push:
+    branches: [master]
+
+jobs:
+  deploy:
+    runs-on: docker
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event.action != 'closed'
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Pick the target
+        id: t
+        run: |
+          if [ "${{ github.event_name }}" = pull_request_target ]; then
+            if [ "${{ github.event.action }}" = closed ]; then echo "cmd=unpreview ${{ github.event.pull_request.number }}" >> $GITHUB_OUTPUT
+            else echo "cmd=preview ${{ github.event.pull_request.number }}" >> $GITHUB_OUTPUT
+                 echo "url=${{ vars.PREVIEW_BASE }}/previews/medina-pr-${{ github.event.pull_request.number }}.html" >> $GITHUB_OUTPUT; fi
+          else echo "cmd=staging" >> $GITHUB_OUTPUT; echo "url=${{ vars.PREVIEW_BASE }}/medina-staging.html" >> $GITHUB_OUTPUT; fi
+      - name: Build (with master's build script; the PR's files are only read as data)
+        if: github.event.action != 'closed'
+        run: |
+          # This job holds the deploy key, so it must never run code from the PR.
+          # build.sh is a fixed text-assembly script: take master's copy, not the PR's.
+          git fetch -q --depth=1 origin master
+          git show FETCH_HEAD:build.sh > build.sh
+          bash build.sh
+      - name: Ship
+        env:
+          KEY: ${{ secrets.DEPLOY_KEY }}
+          KNOWN: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          TARGET: ${{ secrets.DEPLOY_TARGET }}
+        run: |
+          install -d -m 700 ~/.ssh; printf '%s\n' "$KEY" > ~/.ssh/id; chmod 600 ~/.ssh/id; printf '%s\n' "$KNOWN" > ~/.ssh/known_hosts
+          if [ -f index.html ] && [ "${{ github.event.action }}" != closed ]; then in=index.html; else in=/dev/null; fi
+          ssh -i ~/.ssh/id -o BatchMode=yes "$TARGET" ${{ steps.t.outputs.cmd }} < $in
+          rm -f ~/.ssh/id
+      - name: Comment the preview link on the PR
+        if: github.event_name == 'pull_request_target' && github.event.action != 'closed'
+        env:
+          TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: |
+          curl -s -X POST -H "Authorization: token $TOKEN" -H 'Content-Type: application/json' \
+            "${{ github.server_url }}/api/v1/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" \
+            -d "{\"body\":\"Preview of ${{ github.event.pull_request.head.sha }} → ${{ steps.t.outputs.url }}\"}" > /dev/null
+      - name: Tell the activity board
+        if: always()
+        env:
+          HOOK: ${{ vars.ACTIVITY_HOOK }}
+          TARGET: ${{ steps.t.outputs.cmd }}
+          URL: ${{ steps.t.outputs.url }}
+          RESULT: ${{ job.status }}
+        run: |
+          [ -n "$HOOK" ] || exit 0
+          # values travel as env vars and are JSON-encoded by node: nothing from a branch name reaches the shell
+          node -e 'const e=process.env; console.log(JSON.stringify({kind:"deploy",repo:e.GITHUB_REPOSITORY,target:e.TARGET,url:e.URL,actor:e.GITHUB_ACTOR,result:e.RESULT,ref:e.GITHUB_REF_NAME}))' \
+            | curl -s -m 10 -X POST "$HOOK" -H 'Content-Type: application/json' -d @- || true

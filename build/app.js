@@ -565,6 +565,16 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
   // Redrawing ~120 layers + tiles every frame held a Fire TV Stick 4K (PowerVR GE9215) to ~7 fps. ?composite=0 = old path.
   var COMPOSITE = true, COMP_DT = 125, COMP_M = 96, comp = null, landed = [];
   try { COMPOSITE = new URLSearchParams(location.search).get("composite") !== "0"; } catch (e) {}
+  // ?brushes=0 = hide the brush cursors and show only the drawing as it appears; ?brushes=N = a crew of N (1-60)
+  var SHOW_BRUSHES = true;
+  try {
+    var bq = new URLSearchParams(location.search).get("brushes");
+    if (bq === "0") SHOW_BRUSHES = false;
+    else if (bq && +bq >= 1) BRUSHES = Math.min(60, Math.round(+bq));
+    // "reduce motion" set on the device: start calmer, with the moving brush cursors hidden (the drawing
+    // still appears). ?brushes=N or the Brushes button brings them back.
+    else if (bq === null && matchMedia("(prefers-reduced-motion: reduce)").matches) SHOW_BRUSHES = false;
+  } catch (e) {}
   function sortedLayers() {
     return S.jobs.filter(function (j) { return (j.state === "live" || j.state === "done") && j.layer; })
       .sort(function (a, b) { return before(a, b) ? -1 : 1; });
@@ -718,7 +728,7 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
       var t1 = performance.now();
       drawInk();
       var t2 = performance.now();
-      drawCursors(paused ? 0 : dt * speedMult);
+      if (SHOW_BRUSHES) drawCursors(paused ? 0 : dt * speedMult);
       perf.step += t1 - t0; perf.ink += t2 - t1; perf.cur += performance.now() - t2; perf.n++;
       statusEl.style.opacity = S.started ? 0 : 1;
     }
@@ -734,9 +744,9 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
     for (var i = 0; i < BRUSHES; i++) brushes.push(makeBrush(i));
     document.getElementById("seed").textContent = seed;
     document.body.classList.toggle("night", NIGHT);
-    document.getElementById("night").classList.toggle("on", NIGHT);
+    setOn("night", NIGHT);
     statusEl.innerHTML = NIGHT ? "lighting the lamps&hellip;" : "laying the first stones&hellip;";
-    try { history.replaceState(null, "", "?seed=" + encodeURIComponent(seed) + (NIGHT_Q ? "&night=" + NIGHT_Q : "")); } catch (e) {}
+    try { history.replaceState(null, "", pageQuery(seed)); } catch (e) {}
     // init then paper are queued before any chunk request, so a seed always gives the same landscape
     gen.call("init", { seed: seed, dbg: DEBUG, night: NIGHT });
     gen.call("paper").then(function (px) {
@@ -747,12 +757,80 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
     });
   }
   var q = null, TV = false, NIGHT_Q = null;
-  // ?night (or ?night=1) = night version; ?night=auto = night from 19:00 to 07:00 local time, checked at each new city
-  function nightNow() { if (!NIGHT_Q) return false; if (NIGHT_Q !== "auto") return true; var h = new Date().getHours(); return h >= 19 || h < 7; }
+  // ?night (or ?night=1) = night version; ?night=auto = night while the sun is down, checked at each new city.
+  // The sun needs a place: ?lat=..&lon=.. (decimal degrees, east positive). Without them, auto = 19:00 to 07:00 local time.
+  var LAT = NaN, LON = NaN;
+  try { var sp = new URLSearchParams(location.search); LAT = parseFloat(sp.get("lat")); LON = parseFloat(sp.get("lon")); } catch (e) {}
+  // Solar elevation in degrees (low-precision almanac formulas, good to about a minute of sunrise time)
+  function sunAltitude(lat, lon, t) {
+    var R = Math.PI / 180, d = t / 864e5 - 10957.5;
+    var g = (357.529 + 0.98560028 * d) * R, q = 280.459 + 0.98564736 * d;
+    var L = (q + 1.915 * Math.sin(g) + 0.020 * Math.sin(2 * g)) * R, e = (23.439 - 3.6e-7 * d) * R;
+    var ra = Math.atan2(Math.cos(e) * Math.sin(L), Math.cos(L)), dec = Math.asin(Math.sin(e) * Math.sin(L));
+    var H = (18.697374558 + 24.06570982441908 * d) * 15 * R + lon * R - ra;
+    return Math.asin(Math.sin(lat * R) * Math.sin(dec) + Math.cos(lat * R) * Math.cos(dec) * Math.cos(H)) / R;
+  }
+  // The address bar shows the current city (?seed=) so it can be shared; display options ride along so a
+  // reload or a bookmark (or a home-screen icon) keeps them.
+  var KEEP_PARAMS = ["tv", "brushes", "maxw", "awake", "composite"];
+  function pageQuery(seed) {
+    var cur = new URLSearchParams(location.search), out = "?seed=" + encodeURIComponent(seed);
+    if (NIGHT_Q) out += "&night=" + NIGHT_Q;
+    if (isFinite(LAT) && isFinite(LON)) out += "&lat=" + LAT + "&lon=" + LON;
+    KEEP_PARAMS.forEach(function (k) {
+      if (!cur.has(k)) return;
+      var v = cur.get(k); out += "&" + k + (v ? "=" + encodeURIComponent(v) : "");
+    });
+    return out;
+  }
+  function nightNow() {
+    if (!NIGHT_Q) return false; if (NIGHT_Q !== "auto") return true;
+    if (isFinite(LAT) && isFinite(LON)) return sunAltitude(LAT, LON, Date.now()) < -0.833; // sunset to sunrise
+    var h = new Date().getHours(); return h >= 19 || h < 7;
+  }
   try { NIGHT_Q = new URLSearchParams(location.search).get("night"); if (NIGHT_Q === "") NIGHT_Q = "1"; } catch (e) {}
   NIGHT = nightNow();
   try { TV = new URLSearchParams(location.search).has("tv"); q = new URLSearchParams(location.search).get("seed"); DEBUG = new URLSearchParams(location.search).has("debug"); } catch (e) {}
+  // Launched from a home-screen icon: the saved link may carry the seed of the day it was added, so
+  // start a fresh city each launch, and keep the screen on.
+  var STANDALONE = false;
+  // Only a real home-screen launch counts: the manifest opens ./?app, and iOS reports navigator.standalone.
+  // Not "display-mode: fullscreen": a browser in F11 or kiosk mode, or a TV web-view, can match that too.
+  try { STANDALONE = new URLSearchParams(location.search).has("app") || navigator.standalone === true || matchMedia("(display-mode: standalone)").matches; } catch (e) {}
+  // start() strips ?app from the address, so remember the launch for this tab's session: a reload, or
+  // Android restoring the installed app at its last ?seed= URL, stays in app mode. sessionStorage is per
+  // tab, so a normal tab or a link copied out of the app does not inherit it.
+  try {
+    if (STANDALONE) sessionStorage.setItem("medina-app", "1");
+    else STANDALONE = sessionStorage.getItem("medina-app") === "1";
+  } catch (e) {}
+  if (STANDALONE) q = null;
   start(q || String(Date.now()));
+
+  // ?awake (or a home-screen launch): keep the screen from sleeping, for a tablet or phone left on a stand.
+  // Not the default: as a desktop or TV screensaver the display should still be allowed to power off.
+  var AWAKE = STANDALONE, wakeLock = null;
+  try { AWAKE = AWAKE || new URLSearchParams(location.search).has("awake"); } catch (e) {}
+  function keepAwake() {
+    if (!AWAKE || wakeLock || document.visibilityState !== "visible" || !navigator.wakeLock) return;
+    navigator.wakeLock.request("screen").then(function (l) {
+      wakeLock = l; l.addEventListener("release", function () { wakeLock = null; });
+    }).catch(function () {});
+  }
+  document.addEventListener("visibilitychange", keepAwake);
+  window.addEventListener("pointerdown", keepAwake);   // some browsers only grant it after a tap
+  keepAwake();
+
+  // Hosted copies ship a web-app manifest + icons next to the page (for "Add to Home Screen"). Link it only
+  // when it is really there, so a lone downloaded file or a bare copy on a server makes no failing requests.
+  if (/^https?:$/.test(location.protocol) && window.fetch) {
+    fetch("manifest.webmanifest", { method: "HEAD" }).then(function (r) {
+      if (!r.ok) return;
+      var m = document.createElement("link"); m.rel = "manifest"; m.href = "manifest.webmanifest"; document.head.appendChild(m);
+      var a = document.createElement("link"); a.rel = "apple-touch-icon"; a.href = "assets/icon-180.png"; document.head.appendChild(a);
+      var f = document.querySelector('link[rel="icon"]'); if (f) f.href = "assets/icon-192.png";
+    }).catch(function () {});
+  }
   requestAnimationFrame(frame);
 
   // ---------------- UI ----------------
@@ -760,34 +838,72 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
   var ICON_PAUSE = '<svg width="12" height="12" viewBox="0 0 12 12"><rect x="2" y="1.5" width="2.6" height="9" rx="0.8" fill="currentColor"/><rect x="7.4" y="1.5" width="2.6" height="9" rx="0.8" fill="currentColor"/></svg>';
   var ICON_PLAY = '<svg width="12" height="12" viewBox="0 0 12 12"><path d="M3 1.6v8.8l7-4.4z" fill="currentColor"/></svg>';
   document.getElementById("pause").innerHTML = ICON_PAUSE;
-  function setSpeed(m) {
+  // Accessibility: toggle buttons carry aria-pressed, and changes are read out through the polite #announce
+  // region. Only called from UI actions, never from the render loop.
+  var announceEl = document.getElementById("announce");
+  function announce(msg) { announceEl.textContent = msg; }
+  function setOn(id, on) { var el = document.getElementById(id); el.classList.toggle("on", on); el.setAttribute("aria-pressed", on ? "true" : "false"); }
+  function setSpeed(m, quiet) {
     speedMult = m;
-    document.querySelectorAll("[data-speed]").forEach(function (el) { el.classList.toggle("on", +el.dataset.speed === m); });
+    document.querySelectorAll("[data-speed]").forEach(function (el) {
+      var on = +el.dataset.speed === m;
+      el.classList.toggle("on", on); el.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+    if (!quiet) announce("Speed " + m + "×");
   }
-  function togglePause() { paused = !paused; document.getElementById("pause").innerHTML = paused ? ICON_PLAY : ICON_PAUSE; }
-  function toggleNames() { showNames = !showNames; document.getElementById("names").classList.toggle("on", showNames); }
-  function toggleUI() { ui.classList.toggle("hidden"); }
-  function newSeed() { NIGHT = nightNow(); start(String(Math.floor(NRAND() * 1e9))); }
-  function toggleNight() { NIGHT = !NIGHT; NIGHT_Q = NIGHT ? "1" : null; start(S.seed); }
+  function togglePause() {
+    paused = !paused;
+    var el = document.getElementById("pause");
+    el.innerHTML = paused ? ICON_PLAY : ICON_PAUSE;
+    el.setAttribute("aria-label", paused ? "Play" : "Pause"); el.title = paused ? "Play (Space)" : "Pause (Space)";
+    announce(paused ? "Paused" : "Playing");
+  }
+  function toggleNames() { showNames = !showNames; setOn("names", showNames); announce(showNames ? "Names shown" : "Names hidden"); }
+  // Hiding only skips drawCursors(); the brushes keep painting. Clear once so the last cursors don't linger.
+  function toggleBrushes() {
+    SHOW_BRUSHES = !SHOW_BRUSHES;
+    setOn("brushes", SHOW_BRUSHES);
+    if (!SHOW_BRUSHES) { curCtx.setTransform(1, 0, 0, 1, 0, 0); curCtx.clearRect(0, 0, curCv.width, curCv.height); }
+    announce(SHOW_BRUSHES ? "Brushes shown" : "Brushes hidden");
+  }
+  // A hidden toolbar is also taken out of the Tab order (CSS visibility); H brings it back.
+  function toggleUI() {
+    var hide = ui.classList.toggle("hidden");
+    if (hide && ui.contains(document.activeElement)) document.activeElement.blur();
+    announce(hide ? "Toolbar hidden, press H to show it" : "Toolbar shown");
+  }
+  function newSeed() { NIGHT = nightNow(); start(String(Math.floor(NRAND() * 1e9))); announce("New city, seed " + S.seed); }
+  function toggleNight() { NIGHT = !NIGHT; NIGHT_Q = NIGHT ? "1" : null; start(S.seed); announce(NIGHT ? "Night" : "Day"); }
   function fullscreen() {
     if (document.fullscreenElement) document.exitFullscreen();
     else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(function () {});
   }
-  setSpeed(1);
+  setSpeed(1, true);
+  setOn("brushes", SHOW_BRUSHES); setOn("names", showNames); setOn("night", NIGHT);
   // ?tv = screensaver mode (Fire TV Cube): no toolbar, no name tags; brushes still paint
   if (TV) ui.style.display = "none";   // read before start() rewrites the URL to ?seed=
   document.getElementById("pause").onclick = togglePause;
   document.querySelectorAll("[data-speed]").forEach(function (el) { el.onclick = function () { setSpeed(+el.dataset.speed); }; });
   document.getElementById("names").onclick = toggleNames;
+  document.getElementById("brushes").onclick = toggleBrushes;
   document.getElementById("night").onclick = toggleNight;
   document.getElementById("reseed").onclick = newSeed;
   document.getElementById("full").onclick = fullscreen;
   document.getElementById("hide").onclick = toggleUI;
+  // A mouse click leaves focus on the button, so Space would press it again instead of pausing.
+  // Pointer clicks have detail > 0 (keyboard Space/Enter clicks have 0): drop focus after those.
+  ui.addEventListener("click", function (e) {
+    var b = e.target.closest && e.target.closest("button");
+    if (b && e.detail > 0) b.blur();
+  }, true);
   window.addEventListener("keydown", function (e) {
+    // leave browser shortcuts (Ctrl/Cmd/Alt + key) alone, and let Space/Enter press a focused button
+    if (e.ctrlKey || e.metaKey || e.altKey || !e.key) return;
     var k = e.key.toLowerCase();
+    if ((k === " " || k === "enter") && e.target.closest && e.target.closest("button")) return;
     if (k === " ") { togglePause(); e.preventDefault(); }
     else if (k === "1") setSpeed(1); else if (k === "2") setSpeed(2); else if (k === "3") setSpeed(4);
-    else if (k === "l") toggleNames(); else if (k === "m") toggleNight(); else if (k === "n") newSeed();
+    else if (k === "l") toggleNames(); else if (k === "b") toggleBrushes(); else if (k === "m") toggleNight(); else if (k === "n") newSeed();
     else if (k === "h") toggleUI(); else if (k === "f") fullscreen();
   });
   window.addEventListener("pointermove", function (e) { mouse.x = e.clientX; mouse.y = e.clientY; mouse.t = time; mouse.inside = true; });

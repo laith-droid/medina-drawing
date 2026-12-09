@@ -1,0 +1,111 @@
+# Shipping a release. Only the owner can create a vX.Y.Z tag (tag protection), so the tag IS the
+# owner's authorization. Before anything leaves the Forge:
+#   1. the Opus release agent must have said "ship" for exactly this commit (ask Nod to prepare the release)
+#   2. the whole tree passes the privacy scan
+# Then, in parallel:
+#   - production: the built page goes to the TVs (the previous one is kept for rollback)
+#   - GitHub: ONE squashed commit by the public handle (Forge history stays private), plus the tag
+name: publish
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  gate:
+    runs-on: docker
+    outputs:
+      changelog: ${{ steps.verdict.outputs.changelog }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Opus verdict for this exact commit
+        id: verdict
+        env:
+          CHECK: ${{ vars.RELEASE_CHECK }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          curl -sf -m 20 "$CHECK?sha=$sha" -o verdict.json || { echo "release check unreachable"; exit 1; }
+          node -e '
+            const v = require("./verdict.json");
+            if (!v.ship) { console.error("No Opus ship verdict for this commit. Ask Nod to prepare the release, then tag again."); process.exit(1); }
+            console.log(`Opus said ship for ${v.version} at ${v.checked_at}`);
+            require("fs").appendFileSync(process.env.GITHUB_OUTPUT, "changelog<<EOF_CL\n" + (v.changelog || "") + "\nEOF_CL\n");'
+      - name: Privacy scan (whole tree, including the built page)
+        env:
+          PATTERNS: ${{ secrets.PRIVACY_PATTERNS }}
+        run: |
+          [ -n "$PATTERNS" ] || { echo "PRIVACY_PATTERNS secret missing"; exit 1; }
+          if git grep -lIiE "$PATTERNS" HEAD -- .; then echo "private information found in the files above"; exit 1; fi
+          echo clean
+
+  production:
+    needs: gate
+    runs-on: docker
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and ship to production
+        env:
+          KEY: ${{ secrets.DEPLOY_KEY }}
+          KNOWN: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          TARGET: ${{ secrets.DEPLOY_TARGET }}
+        run: |
+          ./build.sh
+          install -d -m 700 ~/.ssh; printf '%s\n' "$KEY" > ~/.ssh/id; chmod 600 ~/.ssh/id; printf '%s\n' "$KNOWN" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/id -o BatchMode=yes "$TARGET" prod < index.html
+          rm -f ~/.ssh/id
+
+  github:
+    needs: gate
+    runs-on: docker
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Publish one squashed commit to GitHub
+        env:
+          KEY: ${{ secrets.PUBLISH_DEPLOY_KEY }}
+          KNOWN: ${{ secrets.PUBLISH_KNOWN_HOSTS }}
+          REMOTE: ${{ vars.PUBLISH_REMOTE }}
+          FIRST_PUBLIC: ${{ vars.FIRST_PUBLIC_COMMIT }}
+          NAME: ${{ vars.PUBLISH_NAME }}
+          EMAIL: ${{ vars.PUBLISH_EMAIL }}
+          CHANGELOG: ${{ needs.gate.outputs.changelog }}
+          PATTERNS: ${{ secrets.PRIVACY_PATTERNS }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          install -d -m 700 ~/.ssh; printf '%s\n' "$KEY" > ~/.ssh/gh; chmod 600 ~/.ssh/gh; printf '%s\n' "$KNOWN" > ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/gh -o BatchMode=yes"
+          git remote add github "$REMOTE"
+          git fetch -q github master
+          # GitHub must hold exactly what we last published, so nothing made there is silently overwritten
+          prev=$(git tag --merged HEAD --sort=-v:refname --list 'v*' | grep -vx "$tag" | head -1 || true)
+          base=${prev:-$FIRST_PUBLIC}
+          if [ "$(git rev-parse FETCH_HEAD^{tree})" != "$(git rev-parse "$base^{tree}")" ]; then
+            echo "GitHub master has changes that are not on the Forge (expected the tree of $base). Not publishing."; exit 1; fi
+          # the commit message is public too: keep only changelog lines with no links, hosts or private names
+          [ -n "$PATTERNS" ] || { echo "PRIVACY_PATTERNS secret missing"; exit 1; }
+          notes=$(printf '%s\n' "$CHANGELOG" | grep -viE "$PATTERNS" | grep -viE 'https?://|www\.|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|@[a-z0-9.-]+\.[a-z]{2,}' || true)
+          msg=$(printf 'Release %s\n\n%s\n' "$tag" "$notes")
+          if printf '%s' "$msg" | grep -qiE "$PATTERNS"; then echo "commit message still matches a private pattern. Not publishing."; exit 1; fi
+          new=$(GIT_AUTHOR_NAME="$NAME" GIT_AUTHOR_EMAIL="$EMAIL" GIT_COMMITTER_NAME="$NAME" GIT_COMMITTER_EMAIL="$EMAIL" \
+                git commit-tree "HEAD^{tree}" -p FETCH_HEAD -m "$msg")
+          git push github "$new:refs/heads/master"
+          git push github "$new:refs/tags/$tag"
+          rm -f ~/.ssh/gh
+          echo "Published $tag to GitHub as ${new:0:12}"
+
+  report:
+    needs: [gate, production, github]
+    if: always()
+    runs-on: docker
+    steps:
+      - name: Tell the activity board
+        env:
+          HOOK: ${{ vars.ACTIVITY_HOOK }}
+          GATE: ${{ needs.gate.result }}
+          PROD: ${{ needs.production.result }}
+          GH: ${{ needs.github.result }}
+        run: |
+          [ -n "$HOOK" ] || exit 0
+          node -e 'const e=process.env; console.log(JSON.stringify({kind:"deploy",repo:e.GITHUB_REPOSITORY,target:"release "+e.GITHUB_REF_NAME,url:"",actor:e.GITHUB_ACTOR,result:`gate ${e.GATE}, production ${e.PROD}, github ${e.GH}`,ref:e.GITHUB_REF_NAME}))' \
+            | curl -s -m 10 -X POST "$HOOK" -H 'Content-Type: application/json' -d @- || true

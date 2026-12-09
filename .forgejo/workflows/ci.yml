@@ -1,0 +1,59 @@
+# Checks every pull request and every push to master.
+# Nothing merges unless these pass (branch protection requires them).
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+jobs:
+  checks:
+    runs-on: docker
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Privacy scan (no personal info may enter this repo; it is published)
+        env:
+          PATTERNS: ${{ secrets.PRIVACY_PATTERNS }}
+        run: |
+          [ -n "$PATTERNS" ] || { echo "PRIVACY_PATTERNS secret missing"; exit 1; }
+          base=$(git merge-base HEAD origin/master 2>/dev/null || git rev-list --max-parents=0 HEAD)
+          hits=$( { git grep -nIiE "$PATTERNS" HEAD -- . ':!index.html' ':!artifact.html' || true; \
+                    git log --format='%an <%ae> %s%n%b' "$base"..HEAD | grep -niE "$PATTERNS" || true; } )
+          if [ -n "$hits" ]; then echo "Private information found (lines hidden on purpose):"; echo "$hits" | cut -d: -f1-2; exit 1; fi
+          echo "clean"
+      - name: JavaScript syntax
+        run: for f in build/*.js tools/*.js tools/*.mjs; do node --check "$f" || exit 1; done
+      - name: Committed build matches the sources
+        run: |
+          ./build.sh
+          git diff --exit-code --stat index.html || { echo "index.html is stale: run ./build.sh and commit it"; exit 1; }
+
+  smoke:
+    runs-on: docker
+    container:
+      image: mcr.microsoft.com/playwright:v1.52.0-noble
+    steps:
+      - uses: actions/checkout@v4
+      - name: Render the page headless
+        run: |
+          npm i --no-save --silent playwright-core@1.52.0
+          node tools/smoke.mjs index.html 12
+
+  report:
+    needs: [checks, smoke]
+    if: always()
+    runs-on: docker
+    steps:
+      - name: Tell the activity board
+        env:
+          HOOK: ${{ vars.ACTIVITY_HOOK }}
+          CHECKS: ${{ needs.checks.result }}
+          SMOKE: ${{ needs.smoke.result }}
+          PR: ${{ github.event.pull_request.number }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
+        run: |
+          [ -n "$HOOK" ] || exit 0
+          # values travel as env vars and are JSON-encoded by node: nothing from a branch name reaches the shell
+          node -e 'const e=process.env; console.log(JSON.stringify({kind:"ci",repo:e.GITHUB_REPOSITORY,ref:e.GITHUB_REF_NAME,head:e.GITHUB_HEAD_REF,actor:e.GITHUB_ACTOR,checks:e.CHECKS,smoke:e.SMOKE,run:e.RUN,event:e.GITHUB_EVENT_NAME,pr:e.PR}))' \
+            | curl -s -m 10 -X POST "$HOOK" -H 'Content-Type: application/json' -d @- || true
