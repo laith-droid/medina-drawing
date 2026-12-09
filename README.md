@@ -24,8 +24,8 @@ Two ready-made links:
 ## ⬇ Download and run it offline
 
 The whole app is one file, `index.html`: no install, no internet needed once you have it, and it loads nothing from
-outside the file. **[Download index.html](https://github.com/laith-droid/medina-drawing/raw/master/index.html)**
-(if the browser shows text instead of saving it, save the page from the browser menu: Ctrl+S / ⌘S on a computer, or the menu's Download / Share option on a phone. Keep the name `index.html`).
+outside the file. **[Download index.html](https://github.com/laith-droid/medina-drawing/releases/latest/download/index.html)**
+(if your browser asks where to save it, keep the name `index.html`).
 
 | Device | Run the downloaded file |
 | --- | --- |
@@ -103,7 +103,7 @@ No browser on your TV (Apple TV, Chromecast)? Open the link on a phone, tablet o
 
 The whole program is one file, [`index.html`](index.html), with no dependencies and no server code.
 
-- **Keep a copy:** [download `index.html`](https://github.com/laith-droid/medina-drawing/raw/master/index.html)
+- **Keep a copy:** [download `index.html`](https://github.com/laith-droid/medina-drawing/releases/latest/download/index.html)
   (see [Download and run it offline](#-download-and-run-it-offline)). The saved file runs offline; just
   double-click it.
 - **Host it yourself:** put `index.html` on any static web server or free static host. Copy

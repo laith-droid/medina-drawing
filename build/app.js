@@ -408,7 +408,7 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
     b.job = bestJob; b.item = best; b.state = "travel";
     best.d = best.iv[0];
     tracePoint(best, best.d, tp); b.tx = tp[0]; b.ty = tp[1];
-    S.started = true;
+    S.started = true; statusEl.setAttribute("aria-hidden", "true");
     return true;
   }
 
@@ -745,6 +745,7 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
     document.getElementById("seed").textContent = seed;
     document.body.classList.toggle("night", NIGHT);
     setOn("night", NIGHT);
+    statusEl.removeAttribute("aria-hidden");
     statusEl.innerHTML = NIGHT ? "lighting the lamps&hellip;" : "laying the first stones&hellip;";
     try { history.replaceState(null, "", pageQuery(seed)); } catch (e) {}
     // init then paper are queued before any chunk request, so a seed always gives the same landscape
