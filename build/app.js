@@ -39,7 +39,11 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
           ext: ob.ext, extPolys: ob.extPolys, stats: ob.stats, svg: ob.svg });
       }
       held = held.filter(function (q) { return !(q.sent && q.b[2] < readyX - 2200); });
-      return { r: { xmax: M.xmax, readyX: readyX, items: items }, t: [] };
+      // The leftmost unfinished object is the limit for the first sheet.
+      // Don't wait for several more screens of scenery before putting pen to paper.
+      var settledX = readyX;
+      for (i = 0; i < held.length; i++) if (!held[i].sent) settledX = Math.min(settledX, held[i].b[0]);
+      return { r: { xmax: M.xmax, readyX: readyX, settledX: settledX, items: items }, t: [] };
     },
     paper: function () {
       var reso = 512, px = new Uint8ClampedArray(reso * reso * 4);
@@ -70,8 +74,17 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
   var VIEW_H = 700;              // world units top to bottom
   var TILE_W = 1024;
   var BRUSHES = 30;              // fixed crew: every screen of landscape carries a similar amount of ink
-  var PAINT_SPEED = 300;         // world units/s along a stroke
-  var TRAVEL_SPEED = 2200;       // brush lifted between strokes
+  var PAINT_SPEED = 260;         // world units/s along a stroke
+  var TRAVEL_SPEED = 1250;       // brush lifted between strokes
+  var ENTRY = 1.45;              // seconds from the first brush to the full crew
+  var TURN = 2.35;               // seconds for the previous sheet to clear
+  var LIFT_OUT = 0.42;           // seconds for the old brushes to lift away
+  var motion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)");
+  function reduced() { return motion && motion.matches; }
+  function smooth(t) {
+    t = Math.max(0, Math.min(1, t));
+    return t * t * (3 - 2 * t);
+  }
   var CAM_BASE = 12;             // world units/s when the crew is keeping up
   var EDGE = 8;                  // strokes must sit this far inside the screen to be painted
   var GEN_AHEAD = 5400, SAFE_MARGIN = 1900; // worker finalizes objects up to genXmax - SAFE_MARGIN
@@ -111,7 +124,7 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
 
   function freshState(seed) {
     return { seed: seed, camX: 0, camV: 0, genXmax: 0, genBusy: false, jobs: [], tiles: new Map(), started: false,
-      strokes: 0, block: Infinity, readyX: 0, svgs: [], stats: { ink: 0, kept: 0, hidden: 0, items: 0, prims: 0 } };
+      strokes: 0, block: Infinity, readyX: 0, settledX: 0, svgs: [], stats: { ink: 0, kept: 0, hidden: 0, items: 0, prims: 0 } };
   }
 
   // ---------------- generator plumbing ----------------
@@ -163,12 +176,10 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
       for (var i = 0; i < p.n; i++) tr.push(P[2 * (p.o + i)], P[2 * (p.o + i) + 1]);
     } else if (it.k === "g") {
       var x0 = it.bb[0], x1 = it.bb[2], y0 = Math.max(0, it.bb[1]), h = Math.min(VIEW_H, it.bb[3]) - y0;
-      var rows = Math.max(1, Math.min(8, Math.ceil(h / 30)));
-      it.rows = rows; it.rowH = h / rows; it.wy0 = y0;
-      for (var r = 0; r < rows; r++) {
-        var y = y0 + (r + 0.5) * it.rowH;
-        if (r % 2 === 0) tr.push(x0, y, x1, y); else tr.push(x1, y, x0, y);
-      }
+      // One dab, then pull the colour diagonally. The wash spreads from that
+      // first contact to the far corner, rather than scanning in square rows.
+      var w = x1 - x0;
+      tr.push(x0 + w * 0.32, y0 + h * 0.22, x1, y0 + h);
     } else tr.push(p.tx - p.size, p.ty, p.tx + p.size, p.ty);
     var cum = new Float32Array(tr.length / 2), L = 0;
     for (var k = 1; k < cum.length; k++) { L += Math.hypot(tr[2 * k] - tr[2 * k - 2], tr[2 * k + 1] - tr[2 * k - 1]); cum[k] = L; }
@@ -177,9 +188,8 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
       it.iv = p.iv && p.iv.length ? p.iv.slice() : [0, it.L];
       for (var q = 0; q < it.iv.length; q++) it.iv[q] = Math.min(it.iv[q], it.L);
     } else it.iv = [0, it.L];
-    it.seg = 0;
-    if (it.k === "g") { var dur = Math.max(0.2, Math.min(1.4, Math.sqrt((x1 - x0) * h) / 200)); it.speed = it.L / dur; }
-    else it.speed = PAINT_SPEED;
+    it.seg = 0; it.elapsed = 0;
+    if (it.k === "g") it.washTime = Math.min(1.4, 0.18 + it.L / 195);
   }
   function seek(it, d) {
     var cum = it.cum, J = it.J;
@@ -272,15 +282,10 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
       c.strokeStyle = p.t === "o" ? p.str : p.str; c.lineWidth = p.wid || 1; c.stroke();
       seek(it, it.d);
     } else if (it.k === "g") {
-      var x0 = it.bb[0], x1 = it.bb[2], y0 = it.wy0;
       c.save();
+      c.globalAlpha = 0.28 + 0.72 * smooth(t);
       c.beginPath();
-      var row = J >> 1, inRow = (J % 2) === 0, done = inRow ? row : row + 1;
-      if (done > 0) c.rect(x0, y0, x1 - x0, done * it.rowH);
-      if (inRow) {
-        var bx = it.tr[2 * J] + (it.tr[2 * J + 2] - it.tr[2 * J]) * t;
-        if (row % 2 === 0) c.rect(x0, y0 + row * it.rowH, bx - x0, it.rowH); else c.rect(bx, y0 + row * it.rowH, x1 - bx, it.rowH);
-      }
+      c.arc(it.tr[0], it.tr[1], it.d, 0, Math.PI * 2);
       c.clip();
       drawScratch(c, it);
       c.restore();
@@ -396,6 +401,11 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
         // near the brush, toward the left edge (the scroll needs it first), farther layers first,
         // opaque fills early (strokes on top of them wait for them)
         var sc = Math.hypot(sx - b.x, sy - b.y) + 0.45 * (it.bb[0] - S.camX) + j.layerRank * 70 + (it.opq ? -80 : 0);
+        // Establish a roofline before scattering tiny openings and accents.
+        if (S.entry < ENTRY && j.layerRank >= 2 && it.k === "r") {
+          var span = Math.max(it.bb[2] - it.bb[0], it.bb[3] - it.bb[1]);
+          sc -= Math.min(105, span) * 2.2 * (1 - S.entry / ENTRY);
+        }
         for (var q = 0; q < brushes.length; q++) {
           var o = brushes[q];
           if (o !== b && o.state !== "idle" && Math.abs(o.x - sx) < 22 && Math.abs(o.y - sy) < 22) sc += 45;
@@ -408,7 +418,13 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
     b.job = bestJob; b.item = best; b.state = "travel";
     best.d = best.iv[0];
     tracePoint(best, best.d, tp); b.tx = tp[0]; b.ty = tp[1];
-    S.started = true; statusEl.setAttribute("aria-hidden", "true");
+    // Set each new brush down at its first mark, never fly in from a random spot.
+    if (!b.placed) { b.x = b.tx; b.y = b.ty; b.placed = true; }
+    if (!S.started) {
+      S.started = true;
+      statusEl.setAttribute("aria-hidden", "true");
+      statusEl.style.opacity = 0;
+    }
     return true;
   }
 
@@ -416,7 +432,7 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
   function makeBrush(i) {
     return { id: i, name: NAMES[i % NAMES.length], color: COLORS[(i * 7) % COLORS.length],
       x: viewW * rnd(0.3, 0.9), y: rnd(150, 500), vx: 0, vy: 0, ivx: 0, ivy: 0, ang: -0.95, state: "idle", job: null, item: null,
-      lift: 1, phase: rnd(0, 6.28), tx: 0, ty: 0 };
+      placed: false, presence: 0, lift: 1, phase: rnd(0, 6.28), tx: 0, ty: 0 };
   }
   var tmp = [0, 0];
   function stepBrush(b, dt, idle, anchor, mouseActive) {
@@ -425,24 +441,31 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
     while (t > 1e-5) {
       if (b.state === "idle") {
         if (picks >= 8 || !pickWork(b)) break;
+        if (!b.presence) { px = b.x; py = b.y; }
         picks++;
       }
       if (b.state === "travel") { // lifted: to the start of the next visible stretch
         var dx = b.tx - b.x, dy = b.ty - b.y, d = Math.hypot(dx, dy);
-        var sp = Math.min(TRAVEL_SPEED, 600 + d * 12);
+        var sp = Math.min(TRAVEL_SPEED, 360 + d * 9);
         var mv = Math.min(d, sp * t);
         if (d > 0) { b.x += dx / d * mv; b.y += dy / d * mv; }
         t -= mv / sp;
-        b.lift += (1 - b.lift) * Math.min(1, dt * 12);
+        b.lift += (1 - b.lift) * Math.min(1, mv / sp * 9);
         if (mv >= d - 1e-6) { b.x = b.tx; b.y = b.ty; b.state = "paint"; b.item.d = b.item.iv[2 * b.item.seg]; }
         continue;
       }
       if (b.state === "paint") {
-        var it = b.item, end = it.iv[2 * it.seg + 1], rem = end - it.d, mv2 = Math.min(rem, it.speed * t);
-        it.d += mv2; t -= mv2 / it.speed;
+        // Ease the touch-down and lift without stopping at every corner.
+        var it = b.item, from = it.iv[2 * it.seg], len = it.iv[2 * it.seg + 1] - from;
+        var duration = it.washTime || Math.max(0.035, len / PAINT_SPEED);
+        var spent = Math.min(t, duration - it.elapsed);
+        it.elapsed += spent; t -= spent;
+        var u = it.elapsed / duration;
+        it.d = from + len * (0.55 * u + 0.45 * smooth(u));
         tracePoint(it, it.d, tmp); b.x = tmp[0]; b.y = tmp[1];
-        b.lift += (0 - b.lift) * Math.min(1, dt * 14);
-        if (it.d >= end - 1e-6) {
+        b.lift += (0 - b.lift) * Math.min(1, spent * 11);
+        if (it.elapsed >= duration - 1e-6) {
+          it.elapsed = 0;
           if (2 * (it.seg + 1) < it.iv.length) { // hidden stretch ahead: lift over it
             it.seg++;
             tracePoint(it, it.iv[2 * it.seg], tmp); b.tx = tmp[0]; b.ty = tmp[1];
@@ -457,7 +480,10 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
       }
     }
     if (b.state === "idle" && t > 1e-5) idleFlock(b, t, idle, anchor, mouseActive);
-    if (dt > 0) { var nvx = (b.x - px) / dt, nvy = (b.y - py) / dt; b.vx += (nvx - b.vx) * 0.3; b.vy += (nvy - b.vy) * 0.3; }
+    // Let a resting brush recede rather than compete with the ink.
+    var target = b.state === "idle" ? 0.16 : 1;
+    b.presence += (target - b.presence) * Math.min(1, dt * (target > b.presence ? 6 : 3));
+    if (dt > 0) { var nvx = (b.x - px) / dt, nvy = (b.y - py) / dt; b.vx += (nvx - b.vx) * dt * 9; b.vy += (nvy - b.vy) * dt * 9; }
   }
 
   function idleFlock(b, dt, idle, anchor, mouseActive) {
@@ -505,6 +531,7 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
         S.genBusy = false;
         S.genXmax = r.xmax;
         S.readyX = r.readyX;
+        S.settledX = r.settledX;
         r.items.forEach(function (it) {
           it.state = "pending";
           if (it.svg) S.svgs.push({ key: it.key, seq: it.seq, svg: it.svg });
@@ -515,12 +542,17 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
     }
     if (!S.placed) {
       // first screen: wait until every object that reaches into it is final, then start left of all of them
-      if (S.readyX < viewW + 3000) return; // GEN_AHEAD - SAFE_MARGIN must exceed this
+      if (S.settledX < viewW) return;
       var minX = 0;
       S.jobs.forEach(function (j) { if (j.b[0] < viewW) minX = Math.min(minX, j.b[0]); });
       S.camX = minX - EDGE * 2;
       S.placed = true;
-      brushes.forEach(function (b) { b.x = S.camX + viewW * rnd(0.5, 0.9); b.y = rnd(150, 500); });
+      S.entry = reduced() ? ENTRY : 0;
+      brushes.forEach(function (b) {
+        b.x = S.camX + viewW * rnd(0.18, 0.82); b.y = rnd(150, 500);
+        // every city starts with a clean crew: set down at the first mark, faded in, nothing in hand
+        b.placed = false; b.presence = 0; b.lift = 1; b.state = "idle"; b.job = null; b.item = null;
+      });
     }
     for (var k = 0; k < S.jobs.length; k++) {
       var j = S.jobs[k];
@@ -532,7 +564,10 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
     var idle = brushes.filter(function (b) { return b.state === "idle"; });
     var anchor = mouseActive ? { x: mouse.wx, y: mouse.wy } :
       { x: S.camX + viewW * (0.8 + 0.05 * Math.sin(time * 0.21)), y: 320 + 70 * Math.sin(time * 0.33) };
-    for (k = 0; k < brushes.length; k++) stepBrush(brushes[k], dt, idle, anchor, mouseActive);
+    // A few guide strokes, then the detail brushes join in small waves.
+    S.entry = Math.min(ENTRY, S.entry + dt);
+    var count = Math.min(brushes.length, 3 + Math.floor(brushes.length * smooth(S.entry / ENTRY)));
+    for (k = 0; k < count; k++) stepBrush(brushes[k], dt, idle, anchor, mouseActive);
     bakeReady();
     S.jobs = S.jobs.filter(function (j) { return j.state !== "baked"; });
     // camera: the left edge may not pass any stroke that is still unpainted
@@ -573,14 +608,16 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
     else if (bq && +bq >= 1) BRUSHES = Math.min(60, Math.round(+bq));
     // "reduce motion" set on the device: start calmer, with the moving brush cursors hidden (the drawing
     // still appears). ?brushes=N or the Brushes button brings them back.
-    else if (bq === null && matchMedia("(prefers-reduced-motion: reduce)").matches) SHOW_BRUSHES = false;
+    else if (bq === null && reduced()) SHOW_BRUSHES = false;
   } catch (e) {}
   function sortedLayers() {
     return S.jobs.filter(function (j) { return (j.state === "live" || j.state === "done") && j.layer; })
       .sort(function (a, b) { return before(a, b) ? -1 : 1; });
   }
   function rebuildComposite(now) {
-    var x0 = S.camX - COMP_M, w = viewW + 2 * COMP_M;
+    // Keep the ink on the same pixel grid between merges; only the camera
+    // blit should move it. Fractional rebuild origins make fine lines pulse.
+    var x0 = Math.floor((S.camX - COMP_M) * TS) / TS, w = viewW + 2 * COMP_M;
     var cw = Math.ceil(w * TS), ch = Math.ceil(VIEW_H * TS);
     if (!comp || comp.cv.width !== cw || comp.cv.height !== ch) {
       var cv = document.createElement("canvas"); cv.width = cw; cv.height = ch;
@@ -683,20 +720,85 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
   function stamp(c, cv) { var P = SPR.pad; c.drawImage(cv, SPR.x0 - P, SPR.y0 - P, SPR.w + 2 * P, SPR.h + 2 * P); }
   function drawBrush(c, b, sx, sy) {
     var painting = b.state === "paint";
-    var s = 1 + b.lift * 0.1;
+    var s = Math.min(0.84, 0.55 + W / 4000) * (1 + b.lift * 0.06);
+    var alpha = c.globalAlpha * b.presence * (0.9 - b.lift * 0.46);
     c.save();
     c.translate(sx, sy); c.rotate(b.ang); c.scale(s, s);
     if (b.lift > 0.3) {
-      c.globalAlpha = 0.18 * b.lift; c.translate(3, 5); stamp(c, brushSprite("shadow")); c.translate(-3, -5); c.globalAlpha = 1;
+      c.globalAlpha = alpha * 0.18 * b.lift; c.translate(3, 5); stamp(c, brushSprite("shadow")); c.translate(-3, -5);
     }
+    c.globalAlpha = alpha;
     stamp(c, brushSprite(b.color, painting));
     c.restore();
     if (showNames) {
       c.save();
       c.font = "600 10.5px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif";
-      var tw = c.measureText(b.name).width, lx = sx + 8 + tw + 10 > W - 4 ? sx - 8 - tw - 10 : sx + 8, ly = sy + 10;
+      if (!b.labelWidth) b.labelWidth = c.measureText(b.name).width;
+      var tw = b.labelWidth, lx = sx + 8 + tw + 10 > W - 4 ? sx - 8 - tw - 10 : sx + 8, ly = sy + 10;
       c.fillStyle = b.color; c.beginPath(); c.roundRect(lx, ly, tw + 10, 16, 8); c.fill();
       c.fillStyle = "#fff"; c.textBaseline = "middle"; c.fillText(b.name, lx + 5, ly + 8.5);
+      c.restore();
+    }
+  }
+  // One frozen sheet, not a second running city. Flatten the actual paper and
+  // ink before changing palettes. The cursor canvas doubles as the overlay,
+  // so there's no extra full-screen layer during ordinary scrolling.
+  var paperTile = null, turn = null, feather = null;
+  function saveSheet() {
+    if (!S || (!S.started && !turn)) return;
+    var cv = document.createElement("canvas");
+    cv.width = inkCv.width; cv.height = inkCv.height;
+    var c = cv.getContext("2d"), night = document.body.classList.contains("night");
+    c.save();
+    c.scale(dpr, dpr);
+    c.fillStyle = paperTile ? c.createPattern(paperTile, "repeat") : night ? "#151b31" : "#f6f4ef";
+    c.fillRect(0, 0, W, H);
+    c.restore();
+    if (!night) c.globalCompositeOperation = "multiply";
+    c.drawImage(inkCv, 0, 0);
+    c.globalCompositeOperation = "source-over";
+    // A second request mid-dissolve starts with exactly the current blend.
+    if (turn) c.drawImage(curCv, 0, 0);
+    // Snapshot the brushes (not the live objects) so the lift-out keeps the poses they had at the handoff.
+    var poses = !turn && SHOW_BRUSHES ? brushes.filter(function (b) { return b.placed; }).map(function (b) {
+      return { x: b.x, y: b.y, ang: b.ang, lift: b.lift, presence: b.presence, color: b.color,
+               state: b.state, name: b.name, labelWidth: b.labelWidth, placed: true };
+    }) : [];
+    turn = { cv: cv, poses: poses, camX: S.camX, night: night, age: 0, progress: 0 };
+    if (!feather && !reduced()) {
+      // Wide, slightly uneven waterline, sampled from a small reusable mask.
+      feather = document.createElement("canvas");
+      feather.width = 512; feather.height = 64;
+      var f = feather.getContext("2d"), mask = f.createImageData(512, 64);
+      for (var y = 0; y < 64; y++) {
+        var edge = 256 + 9 * Math.sin(y * 0.12) + 3 * Math.sin(y * 0.37);
+        for (var x = 0; x < 512; x++) mask.data[(y * 512 + x) * 4 + 3] = 255 * smooth(0.5 + (edge - x) / 208);
+      }
+      f.putImageData(mask, 0, 0);
+    }
+  }
+  function drawTurn(c, dt) {
+    turn.age += dt;
+    // Hold for a slow generator; don't spend the transition on empty paper.
+    if (S.started) turn.progress += dt / TURN;
+    var p = turn.progress;
+    if (p >= 1 || (S.started && reduced())) { turn = null; return; }
+    var w = curCv.width, h = curCv.height;
+    c.save();
+    if (turn.night !== NIGHT) c.globalAlpha = 1 - smooth(p);
+    c.drawImage(turn.cv, 0, 0, w, h);
+    if (p > 0 && feather && turn.night === NIGHT) {
+      c.globalCompositeOperation = "destination-out";
+      c.drawImage(feather, (1 - p) * 384, 0, 128, 64, 0, 0, w, h);
+    }
+    c.restore();
+    if (SHOW_BRUSHES && turn.age < LIFT_OUT && !reduced()) {
+      c.save(); c.scale(dpr, dpr);
+      c.globalAlpha = 1 - smooth(turn.age / LIFT_OUT);
+      for (var i = 0; i < turn.poses.length; i++) {
+        var b = turn.poses[i];
+        if (b.placed) drawBrush(c, b, (b.x - turn.camX) * Vc, b.y * Vc);
+      }
       c.restore();
     }
   }
@@ -704,14 +806,23 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
     var c = curCtx;
     c.setTransform(1, 0, 0, 1, 0, 0);
     c.clearRect(0, 0, curCv.width, curCv.height);
+    if (turn) drawTurn(c, dt);
+    if (!SHOW_BRUSHES) return;
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
     for (var k = 0; k < brushes.length; k++) {
       var b = brushes[k];
-      var tilt = Math.max(-0.5, Math.min(0.5, b.vx / 1200));
-      var wob = b.state === "paint" ? Math.sin(time * 11 + b.phase) * 0.06 : 0;
-      b.ang += (-0.95 + tilt + wob - b.ang) * Math.min(1, dt * 10);
+      if (!b.placed) continue;
+      // Don't show a new tip until the sheet beneath it has come through.
+      if (turn) {
+        var x = (b.x - S.camX) / viewW;
+        c.globalAlpha = turn.night !== NIGHT ? smooth(turn.progress) : smooth((turn.progress * 3 - x - 0.3) / 1.4);
+      }
+      var tilt = Math.max(-0.28, Math.min(0.28, b.vx / 1600));
+      var wob = Math.sin(time * 5 + b.phase) * 0.035 * (1 - b.lift);
+      b.ang += (-0.95 + tilt + wob - b.ang) * Math.min(1, dt * 7);
       drawBrush(c, b, (b.x - S.camX) * Vc, b.y * Vc);
     }
+    c.globalAlpha = 1;
   }
 
   // ---------------- loop ----------------
@@ -728,14 +839,14 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
       var t1 = performance.now();
       drawInk();
       var t2 = performance.now();
-      if (SHOW_BRUSHES) drawCursors(paused ? 0 : dt * speedMult);
+      if (turn || SHOW_BRUSHES) drawCursors(paused ? 0 : dt);
       perf.step += t1 - t0; perf.ink += t2 - t1; perf.cur += performance.now() - t2; perf.n++;
-      statusEl.style.opacity = S.started ? 0 : 1;
     }
     requestAnimationFrame(frame);
   }
 
   function start(seed) {
+    saveSheet();
     if (gen) gen.kill();
     gen = makeGenerator();
     S = freshState(seed);
@@ -745,15 +856,21 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
     document.getElementById("seed").textContent = seed;
     document.body.classList.toggle("night", NIGHT);
     setOn("night", NIGHT);
-    statusEl.removeAttribute("aria-hidden");
-    statusEl.innerHTML = NIGHT ? "lighting the lamps&hellip;" : "laying the first stones&hellip;";
+    if (!turn) {
+      statusEl.removeAttribute("aria-hidden");
+      statusEl.style.opacity = 1;
+      statusEl.innerHTML = NIGHT ? "lighting the lamps&hellip;" : "laying the first stones&hellip;";
+    } else drawCursors(0);
     try { history.replaceState(null, "", pageQuery(seed)); } catch (e) {}
     // init then paper are queued before any chunk request, so a seed always gives the same landscape
     gen.call("init", { seed: seed, dbg: DEBUG, night: NIGHT });
+    var current = S;
     gen.call("paper").then(function (px) {
+      if (S !== current) return;
       var cv = document.createElement("canvas");
       cv.width = cv.height = 512;
       cv.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(px), 512, 512), 0, 0);
+      paperTile = cv;
       paperEl.style.backgroundImage = "url(" + cv.toDataURL() + ")";
     });
   }
@@ -860,11 +977,11 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
     announce(paused ? "Paused" : "Playing");
   }
   function toggleNames() { showNames = !showNames; setOn("names", showNames); announce(showNames ? "Names shown" : "Names hidden"); }
-  // Hiding only skips drawCursors(); the brushes keep painting. Clear once so the last cursors don't linger.
+  // The brushes keep painting even when hidden. Keep any outgoing sheet visible.
   function toggleBrushes() {
     SHOW_BRUSHES = !SHOW_BRUSHES;
     setOn("brushes", SHOW_BRUSHES);
-    if (!SHOW_BRUSHES) { curCtx.setTransform(1, 0, 0, 1, 0, 0); curCtx.clearRect(0, 0, curCv.width, curCv.height); }
+    if (!SHOW_BRUSHES) drawCursors(0);
     announce(SHOW_BRUSHES ? "Brushes shown" : "Brushes hidden");
   }
   // A hidden toolbar is also taken out of the Tab order (CSS visibility); H brings it back.
