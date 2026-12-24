@@ -1,4 +1,4 @@
-// Smoke test: first the generator check (tools/check-city.js), then headless: load
+// Smoke test: first the generator and pen checks (tools/check-city.js, check-pace.js), then headless: load
 // the built page, let the brushes paint, fail on page errors or a blank canvas. Writes smoke.png for the PR.
 // Usage: node tools/smoke.mjs [index.html] [seconds]
 import { chromium } from 'playwright-core';
@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 
 // Windows and doors only where there is a wall (throws on failure).
 execFileSync(process.execPath, [fileURLToPath(new URL('./check-city.js', import.meta.url))], { stdio: 'inherit' });
+// The pen slows in corners and the lifted brush lands where it should.
+execFileSync(process.execPath, [fileURLToPath(new URL('./check-pace.js', import.meta.url))], { stdio: 'inherit' });
 
 const file = path.resolve(process.argv[2] || 'index.html');
 const secs = Number(process.argv[3] || 12);

@@ -12,6 +12,8 @@ It stands on the following open-source work:
 - **[OKLab](https://bottosson.github.io/posts/oklab/)** by Björn Ottosson (public domain / MIT): the colour
   conversion used to fade the far rows towards the paper (`build/medina-lib.js`). The idea of mixing colours in
   OKLab came from [chroma.js](https://github.com/gka/chroma.js); no code from it is used.
+- **[Anime.js](https://github.com/juliangarnier/anime)** by Julian Garnier (MIT): the idea of moving the lifted
+  brushes on a spring (`build/hand.js`). No code from it is used.
 
 The medina generator (`build/medina-lib.js`) and the brush engine (`build/parse.js`, `build/vis.js`,
-`build/app.js`) were written for this project.
+`build/hand.js`, `build/app.js`) were written for this project.

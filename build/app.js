@@ -75,7 +75,9 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
   var TILE_W = 1024;
   var BRUSHES = 30;              // fixed crew: every screen of landscape carries a similar amount of ink
   var PAINT_SPEED = 260;         // world units/s along a stroke
-  var TRAVEL_SPEED = 1250;       // brush lifted between strokes
+  var SPRING = 45;               // stiffness (natural frequency, 1/s) of a lifted brush between strokes
+  var STAGGER = 0.12;            // resting brushes that find work together start up to this far apart
+  var HANDS = 5;                 // most brushes on one building at a time
   var ENTRY = 1.45;              // seconds from the first brush to the full crew
   var TURN = 2.35;               // seconds for the previous sheet to clear
   var LIFT_OUT = 0.42;           // seconds for the old brushes to lift away
@@ -188,7 +190,7 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
       it.iv = p.iv && p.iv.length ? p.iv.slice() : [0, it.L];
       for (var q = 0; q < it.iv.length; q++) it.iv[q] = Math.min(it.iv[q], it.L);
     } else it.iv = [0, it.L];
-    it.seg = 0; it.elapsed = 0;
+    it.seg = 0; it.elapsed = 0; it.tm = HAND.paceTable(tr, cum, it.L); it.K = 0;
     if (it.k === "g") it.washTime = Math.min(1.4, 0.18 + it.L / 195);
   }
   function seek(it, d) {
@@ -321,7 +323,7 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
     j.lctx.setTransform(TS, 0, 0, TS, -j.lx0 * TS, -j.ly0 * TS);
     j.occ = [];
     for (k = 0; k < j.prims.length; k++) if (j.prims[k].occ) j.occ.push(k);
-    j.scan = 0; j.open = []; j.left = j.items.length;
+    j.scan = 0; j.open = []; j.left = j.items.length; j.hands = 0;
     j.layerRank = j.key < -4000 ? 0 : j.key < 0 ? 1 : 2 + Math.max(0, (j.key - 250) / 120);
     for (k = 0; k < j.items.length; k++) { var it = j.items[k]; it.s = 0; it.i = k; if (it.k === "o" && !(j.prims[it.m[0]].iv || []).length) it.k = "g"; }
     if (!j.left) j.state = "done";
@@ -342,7 +344,7 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
         if (o.s === 2 && depsMet(j, o)) {
           drawScratch(j.lctx, o);
           if (COMPOSITE && o.sc) landed.push({ sc: o.sc, ox: o.ox, oy: o.oy }); // shown on top until the next composite
-          o.s = 3; o.sc = o.tr = o.cum = null;
+          o.s = 3; o.sc = o.tr = o.cum = o.tm = null;
           j.open.splice(k, 1); k--;
           j.left--; S.strokes++;
           if (o.opq) again = true;
@@ -386,17 +388,35 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
     open.splice(lo, 0, it.i);
   }
   var tp = [0, 0];
+  // Stay with the building: the next unfinished stroke of the object this brush was on, in drawing order
+  // (outline, then openings, then details); of the next few, the one closest to the brush.
+  function nextAtHome(b) {
+    var j = b.home, best = null, bestD = Infinity;
+    if (!j || j.state !== "live" || j.hands >= HANDS) return null;
+    for (var i = j.scan, found = 0; i < j.items.length && found < 4; i++) {
+      var it = j.items[i];
+      if (!claimable(it)) continue;
+      found++;
+      var d = Math.hypot((it.bb[0] + it.bb[2]) / 2 - b.x, (it.bb[1] + it.bb[3]) / 2 - b.y);
+      if (d < bestD) { bestD = d; best = it; }
+    }
+    return best;
+  }
+  // close enough to the left edge to be holding up the scroll
+  function urgent(it) { return it.bb[0] < S.camX + EDGE + viewW * 0.2; }
   function pickWork(b) {
-    var best = null, bestJob = null, bestScore = Infinity;
+    var best = null, bestJob = null, bestScore = Infinity, home = nextAtHome(b), pressed = false;
     for (var k = 0; k < S.jobs.length; k++) {
       var j = S.jobs[k];
       if (j.state !== "live") continue;
       while (j.scan < j.items.length && j.items[j.scan].s !== 0) j.scan++;
+      if (j.hands >= HANDS) continue;
       var found = 0;
       for (var i = j.scan; i < j.items.length && found < 16; i++) {
         var it = j.items[i];
         if (!claimable(it)) continue;
         found++;
+        if (urgent(it)) pressed = true;
         var sx = (it.bb[0] + it.bb[2]) / 2, sy = (it.bb[1] + it.bb[3]) / 2;
         // near the brush, toward the left edge (the scroll needs it first), farther layers first,
         // opaque fills early (strokes on top of them wait for them)
@@ -413,9 +433,14 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
         if (sc < bestScore) { bestScore = sc; best = it; bestJob = j; }
       }
     }
+    // leave the building only when it has nothing left, or the left edge needs something else first
+    if (home && (urgent(home) || !pressed)) { best = home; bestJob = b.home; }
     if (!best) return false;
     claim(bestJob, best);
-    b.job = bestJob; b.item = best; b.state = "travel";
+    bestJob.hands++;
+    b.job = b.home = bestJob; b.item = best; b.state = "travel";
+    b.delay = b.rested ? rnd(0, STAGGER) : 0; b.rested = false;
+    b.svx = b.vx; b.svy = b.vy;
     best.d = best.iv[0];
     tracePoint(best, best.d, tp); b.tx = tp[0]; b.ty = tp[1];
     // Set each new brush down at its first mark, never fly in from a random spot.
@@ -432,11 +457,12 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
   function makeBrush(i) {
     return { id: i, name: NAMES[i % NAMES.length], color: COLORS[(i * 7) % COLORS.length],
       x: viewW * rnd(0.3, 0.9), y: rnd(150, 500), vx: 0, vy: 0, ivx: 0, ivy: 0, ang: -0.95, state: "idle", job: null, item: null,
-      placed: false, presence: 0, lift: 1, phase: rnd(0, 6.28), tx: 0, ty: 0 };
+      placed: false, presence: 0, lift: 1, phase: rnd(0, 6.28), tx: 0, ty: 0, svx: 0, svy: 0, home: null, rested: true, delay: 0 };
   }
   var tmp = [0, 0];
   function stepBrush(b, dt, idle, anchor, mouseActive) {
-    if (b.state !== "paint" && b.x < S.camX + EDGE) b.x = S.camX + EDGE; // the scroll just passed this spot
+    // the scroll just passed this spot (unless the brush is on its way to a mark out there)
+    if (b.state !== "paint" && b.x < S.camX + EDGE && !(b.state === "travel" && b.tx < S.camX + EDGE)) b.x = S.camX + EDGE;
     var px = b.x, py = b.y, t = dt, picks = 0;
     while (t > 1e-5) {
       if (b.state === "idle") {
@@ -444,24 +470,24 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
         if (!b.presence) { px = b.x; py = b.y; }
         picks++;
       }
-      if (b.state === "travel") { // lifted: to the start of the next visible stretch
-        var dx = b.tx - b.x, dy = b.ty - b.y, d = Math.hypot(dx, dy);
-        var sp = Math.min(TRAVEL_SPEED, 360 + d * 9);
-        var mv = Math.min(d, sp * t);
-        if (d > 0) { b.x += dx / d * mv; b.y += dy / d * mv; }
-        t -= mv / sp;
-        b.lift += (1 - b.lift) * Math.min(1, mv / sp * 9);
-        if (mv >= d - 1e-6) { b.x = b.tx; b.y = b.ty; b.state = "paint"; b.item.d = b.item.iv[2 * b.item.seg]; }
+      if (b.state === "travel") { // lifted: on its spring to the start of the next visible stretch
+        if (b.delay > 0) { var held = Math.min(b.delay, t); b.delay -= held; t -= held; continue; }
+        var slice = Math.min(t, 1 / 120); // so it touches down close to the right moment
+        t -= slice;
+        b.lift += (1 - b.lift) * Math.min(1, slice * 9);
+        if (HAND.spring(b, SPRING, slice)) { b.state = "paint"; b.item.d = b.item.iv[2 * b.item.seg]; }
         continue;
       }
       if (b.state === "paint") {
-        // Ease the touch-down and lift without stopping at every corner.
+        // A hand's pace: slow into bends and corners, run on the straights. The stretch still takes
+        // len / PAINT_SPEED, so the average speed and the ink per second do not depend on its shape.
         var it = b.item, from = it.iv[2 * it.seg], len = it.iv[2 * it.seg + 1] - from;
         var duration = it.washTime || Math.max(0.035, len / PAINT_SPEED);
+        if (!it.elapsed) { it.t0 = HAND.timeAt(it.tm, it.L, from); it.t1 = HAND.timeAt(it.tm, it.L, from + len); }
         var spent = Math.min(t, duration - it.elapsed);
         it.elapsed += spent; t -= spent;
         var u = it.elapsed / duration;
-        it.d = from + len * (0.55 * u + 0.45 * smooth(u));
+        it.d = u < 1 ? HAND.distAt(it, it.t0 + (it.t1 - it.t0) * u) : from + len;
         tracePoint(it, it.d, tmp); b.x = tmp[0]; b.y = tmp[1];
         b.lift += (0 - b.lift) * Math.min(1, spent * 11);
         if (it.elapsed >= duration - 1e-6) {
@@ -469,16 +495,18 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
           if (2 * (it.seg + 1) < it.iv.length) { // hidden stretch ahead: lift over it
             it.seg++;
             tracePoint(it, it.iv[2 * it.seg], tmp); b.tx = tmp[0]; b.ty = tmp[1];
-            b.state = "travel";
+            b.state = "travel"; b.svx = b.vx; b.svy = b.vy;
             continue;
           }
           it.d = it.L;
           var j = b.job;
           b.state = "idle"; b.job = null; b.item = null;
+          j.hands--;
           finishItem(j, it);
         }
       }
     }
+    if (b.state === "idle") b.rested = true; // found nothing to do
     if (b.state === "idle" && t > 1e-5) idleFlock(b, t, idle, anchor, mouseActive);
     // Let a resting brush recede rather than compete with the ink.
     var target = b.state === "idle" ? 0.16 : 1;
@@ -551,7 +579,7 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
       brushes.forEach(function (b) {
         b.x = S.camX + viewW * rnd(0.18, 0.82); b.y = rnd(150, 500);
         // every city starts with a clean crew: set down at the first mark, faded in, nothing in hand
-        b.placed = false; b.presence = 0; b.lift = 1; b.state = "idle"; b.job = null; b.item = null;
+        b.placed = false; b.presence = 0; b.lift = 1; b.state = "idle"; b.job = null; b.item = null; b.home = null; b.rested = true;
       });
     }
     for (var k = 0; k < S.jobs.length; k++) {
@@ -1028,7 +1056,7 @@ function DRIVER(L, PARSE, VISF, VIEW_H, SAFE) {
   document.addEventListener("pointerleave", function () { mouse.inside = false; });
   // debug: land every live item at once, to compare the result with shan-shui's own SVG
   function instant() {
-    brushes.forEach(function (b) { b.state = "idle"; b.job = null; b.item = null; });
+    brushes.forEach(function (b) { b.state = "idle"; b.job = null; b.item = null; b.home = null; });
     S.jobs.forEach(function (j) { if (j.state === "pending" && j.b[0] < S.camX + viewW) goLive(j); });
     S.jobs.forEach(function (j) {
       if (j.state !== "live") return;
