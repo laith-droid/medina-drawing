@@ -267,6 +267,43 @@ var MEM;
   // =====================================================================================
   var INK, INK_FAR, INK_MID, INK_FILL, GOLD, GOLD_PALE, GOLD_INK, BLUE, BLUE_PALE, BLUE_INK, LIT, TINT, HILL_TINT, NIGHT = false;
   var WHITE = "white";
+  var VIEW_H = 700, GROUND = 714, ROW_DY = 50, NROWS = 11, SCALE = 1.18;
+  // Air between the rows: rows further back are drawn lighter (ink mixed towards the paper) and thinner.
+  var PAPER_DAY = [246, 244, 239], PAPER_NIGHT = [21, 27, 49], BACK_FADE = 0.35, BACK_THIN = 0.18;
+  var ROW_INKS = [], ROW_W = 1;
+
+  // OKLab, after Björn Ottosson's published conversion (public domain / MIT).
+  function toOklab(c) {
+    var v = c.map(function (u) { u /= 255; return u <= 0.04045 ? u / 12.92 : Math.pow((u + 0.055) / 1.055, 2.4); });
+    var l = Math.cbrt(0.4122214708 * v[0] + 0.5363325363 * v[1] + 0.0514459929 * v[2]);
+    var m = Math.cbrt(0.2119034982 * v[0] + 0.6806995451 * v[1] + 0.1073969566 * v[2]);
+    var k = Math.cbrt(0.0883024619 * v[0] + 0.2817188376 * v[1] + 0.6299787005 * v[2]);
+    return [0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * k, 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * k,
+      0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * k];
+  }
+  function fromOklab(L) {
+    var l = Math.pow(L[0] + 0.3963377774 * L[1] + 0.2158037573 * L[2], 3);
+    var m = Math.pow(L[0] - 0.1055613458 * L[1] - 0.0638541728 * L[2], 3);
+    var k = Math.pow(L[0] - 0.0894841775 * L[1] - 1.2914855480 * L[2], 3);
+    return [4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * k, -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * k,
+      -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * k].map(function (u) {
+      u = u <= 0.0031308 ? u * 12.92 : 1.055 * Math.pow(u, 1 / 2.4) - 0.055;
+      return Math.round(255 * Math.max(0, Math.min(1, u)));
+    });
+  }
+  // an rgba() colour moved the share t of the way to the paper; its alpha stays
+  function towardsPaper(col, paper, t) {
+    var n = col.match(/[\d.]+/g).map(Number), a = toOklab(n.slice(0, 3)), b = toOklab(paper);
+    var c = fromOklab(a.map(function (u, i) { return u + (b[i] - u) * t; }));
+    return "rgba(" + c.join(",") + "," + n[3] + ")";
+  }
+  // switches the pen to the colours and weight of row r (0 = front)
+  function setRow(r) {
+    var p = ROW_INKS[r];
+    INK = p[0]; INK_FAR = p[1]; INK_MID = p[2]; INK_FILL = p[3]; GOLD = p[4]; GOLD_PALE = p[5]; GOLD_INK = p[6];
+    BLUE = p[7]; BLUE_PALE = p[8]; BLUE_INK = p[9]; LIT = p[10];
+    ROW_W = 1 - BACK_THIN * r / (NROWS - 1);
+  }
   // Day: black ink on paper. Night: chalk lines on indigo, windows lit gold, bodies faintly tinted.
   function setNight(n) {
     NIGHT = !!n;
@@ -281,11 +318,16 @@ var MEM;
       BLUE = "rgba(70,124,214,0.85)"; BLUE_PALE = "rgba(90,140,220,0.4)"; BLUE_INK = "rgba(150,186,246,0.95)";
       LIT = "rgba(246,196,92,0.9)"; TINT = "rgba(190,204,255,0.07)"; HILL_TINT = "rgba(4,6,18,0.4)";
     }
+    // the colours of every row, worked out once per theme
+    var front = [INK, INK_FAR, INK_MID, INK_FILL, GOLD, GOLD_PALE, GOLD_INK, BLUE, BLUE_PALE, BLUE_INK, LIT];
+    ROW_INKS = [front];
+    for (var r = 1; r < NROWS; r++) ROW_INKS.push(front.map(function (c) {
+      return towardsPaper(c, NIGHT ? PAPER_NIGHT : PAPER_DAY, BACK_FADE * r / (NROWS - 1));
+    }));
+    setRow(0);
   }
   setNight(false);
   function OPEN() { return NIGHT && Math.random() < 0.42 ? LIT : INK_FILL; } // a window/door opening (lit at night)
-
-  var VIEW_H = 700, GROUND = 714, ROW_DY = 50, NROWS = 11, SCALE = 1.18;
 
   function R(a, b) { return a + Math.random() * (b - a); }
   function RI(a, b) { return Math.floor(a + Math.random() * (b - a + 1)); }
@@ -310,6 +352,8 @@ var MEM;
     return poly(pl, WHITE) + (t ? poly(pl, t) : "");
   }
   function wash(pl, col) { return poly(pl, col); }    // a filled colour/ink area
+  // a solid thing: hides what is behind it, takes an optional colour, then gets its pen outline
+  function shape(pl, col, outline, o) { return body(pl) + (col ? wash(pl, col) : "") + pen(outline, o); }
 
   function densify(pl, step) {
     var out = [pl[0]];
@@ -323,7 +367,7 @@ var MEM;
   // Layout matches shan-shui's stroke(): p0, L1..Lm, pEnd, Rm..R1, p0.
   function pen(pl, o) {
     o = o || {};
-    var s = o.s || 1, wid = (o.w || 0.55) * (0.6 + 0.4 * s), col = o.col || INK, jit = (o.j == null ? 0.45 : o.j) * s;
+    var s = o.s || 1, wid = (o.w || 0.55) * (0.6 + 0.4 * s) * ROW_W, col = o.col || INK, jit = (o.j == null ? 0.45 : o.j) * s;
     if (pl.length < 2) return "";
     var d = densify(pl, o.step || 4.5);
     if (d.length < 3) d = [d[0], [(d[0][0] + d[1][0]) / 2, (d[0][1] + d[1][1]) / 2], d[1]];
@@ -365,9 +409,6 @@ var MEM;
       p.push([cx + r, jt], [cx + r, yb]);
       return p;
     }
-    if (type === "keyhole") { // horseshoe on a narrow neck: a classic Maghrebi door shape
-      return arch(cx, yb, w, h, "horseshoe");
-    }
     // round
     var ys2 = yb - Math.max(0, h - r);
     p.push([cx - r, yb], [cx - r, ys2]);
@@ -377,26 +418,80 @@ var MEM;
   }
   function scaleAbout(pl, cx, cy, f) { return pl.map(function (q) { return [cx + (q[0] - cx) * f, cy + (q[1] - cy) * f]; }); }
 
-  // Lines of a lattice clipped to a rectangle (diagonal 'sebka' grid), drawn as one zigzag stroke per direction.
-  function lattice(x0, y0, x1, y1, step, col, s) {
+  function pointInPoly(x, y, pl) {
+    var inside = false;
+    for (var i = 0, j = pl.length - 1; i < pl.length; j = i++) {
+      var p = pl[i], q = pl[j];
+      if ((p[1] > y) !== (q[1] > y) && x < p[0] + (q[0] - p[0]) * (y - p[1]) / (q[1] - p[1])) inside = !inside;
+    }
+    return inside;
+  }
+  function onEdge(x, y, pl) {
+    for (var i = 0; i < pl.length; i++) {
+      var a = pl[i], b = pl[(i + 1) % pl.length], dx = b[0] - a[0], dy = b[1] - a[1];
+      var t = Math.max(0, Math.min(1, ((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy || 1)));
+      if (Math.hypot(x - a[0] - dx * t, y - a[1] - dy * t) < 0.05) return true;
+    }
+    return false;
+  }
+  // the pieces of segment a-b that lie inside a polygon
+  function clipPoly(a, b, pl) {
+    var dx = b[0] - a[0], dy = b[1] - a[1], ts = [0, 1], out = [], open = null, i;
+    for (i = 0; i < pl.length; i++) {
+      var p = pl[i], q = pl[(i + 1) % pl.length], ex = q[0] - p[0], ey = q[1] - p[1], den = dx * ey - dy * ex;
+      if (!den) continue;
+      var t = ((p[0] - a[0]) * ey - (p[1] - a[1]) * ex) / den, u = ((p[0] - a[0]) * dy - (p[1] - a[1]) * dx) / den;
+      if (t > 0 && t < 1 && u >= 0 && u <= 1) ts.push(t);
+    }
+    ts.sort(function (m, n) { return m - n; });
+    function at(t) { return [a[0] + dx * t, a[1] + dy * t]; }
+    for (i = 0; i + 1 < ts.length; i++) {
+      if (ts[i + 1] - ts[i] < 1e-3) continue;
+      var mid = at((ts[i] + ts[i + 1]) / 2);
+      if (!pointInPoly(mid[0], mid[1], pl)) { open = null; continue; }
+      if (open) open[1] = at(ts[i + 1]); else out.push(open = [at(ts[i]), at(ts[i + 1])]);
+    }
+    return out;
+  }
+  // Joins clipped pieces into zigzag strokes; lifts the pen where the joining line would leave the shape.
+  function zigzag(pieces, pl, kind, o) {
+    var c = "", path = [];
+    function flush() {
+      if (path.length < 2) return;
+      if (CHECK) CHECK.fills.push({ kind: kind, shape: pl, path: path });
+      c += pen(path, o);
+    }
+    for (var i = 0; i < pieces.length; i++) {
+      var from = path[path.length - 1], to = pieces[i][0];
+      for (var f = 0.25; from && f < 1; f += 0.25) {
+        var x = from[0] + (to[0] - from[0]) * f, y = from[1] + (to[1] - from[1]) * f;
+        if (!pointInPoly(x, y, pl) && !onEdge(x, y, pl)) { flush(); path = []; break; }
+      }
+      path.push(pieces[i][0], pieces[i][1]);
+    }
+    flush();
+    return c;
+  }
+  function flipped(pieces) { return pieces.reverse().map(function (p) { return [p[1], p[0]]; }); }
+  // Lines of a lattice clipped to a polygon (diagonal 'sebka' grid), drawn as one zigzag stroke per direction.
+  function lattice(pl, step, col, s) {
+    var xs = pl.map(function (q) { return q[0]; }), ys = pl.map(function (q) { return q[1]; });
+    var x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs), y0 = Math.min.apply(null, ys), y1 = Math.max.apply(null, ys);
     var c = "", w = x1 - x0, h = y1 - y0;
     if (w < step || h < step) return "";
     for (var dir = -1; dir <= 1; dir += 2) {
-      var path = [], n = Math.ceil((w + h) / step), flip = false;
+      var all = [], n = Math.ceil((w + h) / step), flip = false;
       for (var i = 1; i < n; i++) {
         var off = i * step; // line x - dir*y = const, clipped
-        var pts = [];
         // param: start on top or left edge
         var a = dir > 0 ? [x0 + off, y0] : [x1 - off, y0];
         var b = dir > 0 ? [x0 + off - h, y1] : [x1 - off + h, y1];
-        // clip segment a-b to the rectangle
-        var seg = clipSeg(a, b, x0, y0, x1, y1);
-        if (!seg) continue;
-        if (flip) seg.reverse();
+        var seg = clipPoly(a, b, pl);
+        if (!seg.length) continue;
+        all.push.apply(all, flip ? flipped(seg) : seg);
         flip = !flip;
-        path.push(seg[0], seg[1]);
       }
-      if (path.length >= 2) c += pen(path, { s: s, w: 0.32, col: col, j: 0.15, step: 3 });
+      c += zigzag(all, pl, "lattice", { s: s, w: 0.32, col: col, j: 0.15, step: 3 });
     }
     return c;
   }
@@ -411,17 +506,17 @@ var MEM;
     if (t1 - t0 < 1e-3) return null;
     return [[a[0] + dx * t0, a[1] + dy * t0], [a[0] + dx * t1, a[1] + dy * t1]];
   }
-  // hatching across a rectangle, one continuous zigzag stroke
-  function hatch(x0, y0, x1, y1, step, s, col) {
-    var path = [], h = y1 - y0, flip = false;
+  // hatching across a rectangle, kept inside the outline of the shape it shades
+  function hatch(x0, y0, x1, y1, pl, step, s, col) {
+    var all = [], h = y1 - y0, flip = false;
     for (var x = x0 + step * 0.5; x < x1 + h; x += step) {
       var seg = clipSeg([x, y0], [x - h * 0.7, y1], x0, y0, x1, y1);
-      if (!seg) continue;
-      if (flip) seg.reverse();
+      var cut = seg ? clipPoly(seg[0], seg[1], pl) : [];
+      if (!cut.length) continue;
+      all.push.apply(all, flip ? flipped(cut) : cut);
       flip = !flip;
-      path.push(seg[0], seg[1]);
     }
-    return path.length >= 2 ? pen(path, { s: s, w: 0.28, col: col || INK_MID, j: 0.2, step: 3 }) : "";
+    return zigzag(all, pl, "hatching", { s: s, w: 0.28, col: col || INK_MID, j: 0.2, step: 3 });
   }
 
   // ---------------- small parts ----------------
@@ -441,16 +536,15 @@ var MEM;
   }
   // dome profile from left base over to right base
   function domePts(cx, yb, w, type) {
-    var r = w / 2, p = [], N = 20, k, t, x, y;
+    var r = w / 2, p = [], N = 20, k, t, y;
     for (k = 0; k <= N; k++) {
       t = k / N; // 0 left .. 1 right
       var u = t * 2 - 1; // -1..1
       if (type === "onion") {
         var bulge = 1 + 0.22 * Math.sin(Math.PI * Math.min(1, (1 - Math.abs(u)) * 1.6));
         var hh = Math.sqrt(Math.max(0, 1 - u * u));
-        x = cx + u * r * (1 + 0.25 * Math.pow(hh, 0.7) * (Math.abs(u) < 0.55 ? (Math.abs(u) / 0.55) : 1));
         y = yb - r * 1.15 * Math.pow(hh, 0.8) - r * 0.55 * Math.pow(Math.max(0, 1 - Math.abs(u) * 2.2), 2);
-        p.push([cx + u * r * bulge * (Math.abs(u) > 0.15 ? 1 : 1), y]);
+        p.push([cx + u * r * bulge, y]);
       } else if (type === "pointed") {
         var hh2 = Math.sqrt(Math.max(0, 1 - u * u));
         y = yb - r * (hh2 * 1.0 + 0.45 * Math.pow(Math.max(0, 1 - Math.abs(u)), 2.2));
@@ -465,7 +559,7 @@ var MEM;
     o = o || {};
     var c = "", type = o.type || pick(["half", "onion", "pointed", "half"]);
     var fill = o.fill || wpick([[4, "gold"], [3, "blue"], [3, "white"]]);
-    var dh = o.drum == null ? R(4, 9) * s : o.drum;
+    var dh = Math.max(o.drum == null ? R(4, 9) * s : o.drum, o.hide || 0);
     // drum
     var dw = w * 0.92;
     if (dh > 0) {
@@ -481,10 +575,7 @@ var MEM;
     var p = domePts(cx, yb - dh, w, type);
     var top = p[Math.floor(p.length / 2)];
     for (var q = 0; q < p.length; q++) if (p[q][1] < top[1]) top = p[q];
-    c += body(p);
-    if (fill === "gold") c += wash(p, GOLD);
-    else if (fill === "blue") c += wash(p, BLUE);
-    c += pen(p, { s: s, w: 0.6, col: fill === "white" ? INK : fill === "gold" ? GOLD_INK : BLUE_INK });
+    c += shape(p, fill === "gold" ? GOLD : fill === "blue" ? BLUE : null, p, { s: s, w: 0.6, col: fill === "white" ? INK : fill === "gold" ? GOLD_INK : BLUE_INK });
     // ribs
     if (fill !== "white" || chance(0.6)) {
       var nr = RI(2, 4), colr = fill === "white" ? INK_MID : fill === "gold" ? GOLD_INK : "rgba(240,240,255,0.55)";
@@ -498,85 +589,199 @@ var MEM;
       }
     }
     c += finial(top[0], top[1] + 0.5, s, fill !== "white" || chance(0.5));
-    return { c: c, top: top[1] };
+    return { c: c, top: top[1], drum: dh };
   }
 
-  // a window or opening, centred at cx, bottom at yb
-  function windowAt(cx, yb, s, kind, acc) {
-    var c = "", w, h, p;
-    if (kind === "slit") { w = 2.4 * s; h = 7 * s; return wash(rect(cx - w / 2, yb - h, cx + w / 2, yb), OPEN()); }
+  // ---------------- openings and walls ----------------
+  // An opening is first planned (every size and ornament decided), then offered to a wall, and only drawn if it
+  // fits: plan -> { box: [x0, y0, x1, y1] of everything it draws, draw() }. Checked by tools/check-city.js.
+  function plan(parts, draw) {
+    var b = [1e9, 1e9, -1e9, -1e9];
+    for (var i = 0; i < parts.length; i++) for (var k = 0; k < parts[i].length; k++) {
+      var q = parts[i][k];
+      b = [Math.min(b[0], q[0]), Math.min(b[1], q[1]), Math.max(b[2], q[0]), Math.max(b[3], q[1])];
+    }
+    return { box: b, draw: draw };
+  }
+  var CHECK = null; // set by the checker only: { buildings: [], fills: [], roofs: [], figures: [], nan: 0 }
+  function setCheck(c) { CHECK = c; }
+  function building(tag, s) {
+    var b = CHECK ? { tag: tag, s: s, walls: [] } : null;
+    if (b) CHECK.buildings.push(b);
+    return b;
+  }
+  // One wall with its real outline (a closed polygon). Remembers what is already on it.
+  function wallOf(outline, s, bld) {
+    var taken = [], m = 1.5 * s, rec = bld ? { outline: outline, openings: [], blocks: [] } : null;
+    if (rec) bld.walls.push(rec);
+    // true when the rectangle plus a margin is wholly inside the wall and clear of everything placed before
+    function fits(x0, y0, x1, y1) {
+      x0 -= m; y0 -= m; x1 += m; y1 += m;
+      var i, b, inside = false, cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+      for (i = 0; i < taken.length; i++) { b = taken[i]; if (x0 < b[2] && x1 > b[0] && y0 < b[3] && y1 > b[1]) return false; }
+      for (i = 0; i < outline.length; i++) {
+        var p = outline[i], q = outline[(i + 1) % outline.length];
+        if (clipSeg(p, q, x0, y0, x1, y1)) return false; // an edge of the wall runs through the rectangle
+        if ((p[1] > cy) !== (q[1] > cy) && cx < p[0] + (q[0] - p[0]) * (cy - p[1]) / (q[1] - p[1])) inside = !inside;
+      }
+      return inside;
+    }
+    return {
+      fits: fits,
+      block: function (b) { taken.push(b); if (rec) rec.blocks.push(b); }, // something solid that is not an opening
+      place: function (o) { // draws the opening, or returns "" when there is no room for it
+        var b = o.box;
+        if (!fits(b[0], b[1], b[2], b[3])) return "";
+        taken.push(b);
+        var c = o.draw();
+        if (rec) rec.openings.push(c);
+        return c;
+      }
+    };
+  }
+
+  // a window, centred at cx, bottom at yb
+  function windowPlan(cx, yb, s, kind, acc) {
+    var w, h, p;
+    if (kind === "slit") {
+      w = 2.4 * s; h = 7 * s; p = rect(cx - w / 2, yb - h, cx + w / 2, yb);
+      return plan([p], function () { return wash(p, OPEN()); });
+    }
     if (kind === "square") {
       w = R(5, 7) * s; h = w * R(1, 1.3);
       p = rect(cx - w / 2, yb - h, cx + w / 2, yb);
-      if (acc === "blue") { c += wash(p, BLUE); c += pen(closed(p), { s: s, w: 0.45, col: BLUE_INK }); c += pen([[cx, yb - h], [cx, yb]], { s: s, w: 0.3, col: BLUE_INK, j: 0.1 }); }
-      else if (acc === "open") { c += pen(closed(p), { s: s, w: 0.45 }); c += pen([[cx, yb - h], [cx, yb], [cx, yb - h / 2], [cx - w / 2, yb - h / 2], [cx + w / 2, yb - h / 2]], { s: s, w: 0.3, j: 0.1 }); }
-      else c += wash(p, OPEN());
-      return c;
+      return plan([p], function () {
+        var c = "";
+        if (acc === "blue") { c += wash(p, BLUE); c += pen(closed(p), { s: s, w: 0.45, col: BLUE_INK }); c += pen([[cx, yb - h], [cx, yb]], { s: s, w: 0.3, col: BLUE_INK, j: 0.1 }); }
+        else if (acc === "open") { c += pen(closed(p), { s: s, w: 0.45 }); c += pen([[cx, yb - h], [cx, yb], [cx, yb - h / 2], [cx - w / 2, yb - h / 2], [cx + w / 2, yb - h / 2]], { s: s, w: 0.3, j: 0.1 }); }
+        else c += wash(p, OPEN());
+        return c;
+      });
     }
     if (kind === "grille") {
       w = R(6, 9) * s; h = w * 1.2;
       p = rect(cx - w / 2, yb - h, cx + w / 2, yb);
-      c += pen(closed(p), { s: s, w: 0.45 });
-      var bars = [], nb = 3;
-      for (var i = 1; i <= nb; i++) { var bx = cx - w / 2 + w * i / (nb + 1); bars.push(i % 2 ? [bx, yb - h] : [bx, yb], i % 2 ? [bx, yb] : [bx, yb - h]); }
-      c += pen(bars, { s: s, w: 0.3, j: 0.1 });
-      c += pen([[cx - w / 2 - 1.5 * s, yb + 0.8 * s], [cx + w / 2 + 1.5 * s, yb + 0.8 * s]], { s: s, w: 0.4 });
-      return c;
+      var sill = [[cx - w / 2 - 1.5 * s, yb + 0.8 * s], [cx + w / 2 + 1.5 * s, yb + 0.8 * s]];
+      return plan([p, sill], function () {
+        var c = pen(closed(p), { s: s, w: 0.45 });
+        var bars = [], nb = 3;
+        for (var i = 1; i <= nb; i++) { var bx = cx - w / 2 + w * i / (nb + 1); bars.push(i % 2 ? [bx, yb - h] : [bx, yb], i % 2 ? [bx, yb] : [bx, yb - h]); }
+        return c + pen(bars, { s: s, w: 0.3, j: 0.1 }) + pen(sill, { s: s, w: 0.4 });
+      });
     }
     if (kind === "mashrabiya") { // a projecting lattice box
       w = R(9, 13) * s; h = w * R(1.1, 1.4);
       p = rect(cx - w / 2, yb - h, cx + w / 2, yb);
-      c += body(p);
-      if (acc === "blue") c += wash(p, BLUE_PALE); else if (acc === "gold") c += wash(p, GOLD_PALE);
-      c += pen(closed(p), { s: s, w: 0.5 });
-      c += lattice(cx - w / 2, yb - h, cx + w / 2, yb, 2.6 * s, acc === "gold" ? GOLD_INK : acc === "blue" ? BLUE_INK : INK_MID, s);
-      c += pen([[cx - w / 2 - 1.5 * s, yb - h - 1.2 * s], [cx + w / 2 + 1.5 * s, yb - h - 1.2 * s]], { s: s, w: 0.5 });
-      c += pen([[cx - w / 2 + 1, yb + 1.5 * s], [cx, yb + 3.5 * s], [cx + w / 2 - 1, yb + 1.5 * s]], { s: s, w: 0.35 });
-      return c;
+      var hood = [[cx - w / 2 - 1.5 * s, yb - h - 1.2 * s], [cx + w / 2 + 1.5 * s, yb - h - 1.2 * s]];
+      var foot = [[cx - w / 2 + 1, yb + 1.5 * s], [cx, yb + 3.5 * s], [cx + w / 2 - 1, yb + 1.5 * s]];
+      return plan([p, hood, foot], function () {
+        var c = body(p);
+        if (acc === "blue") c += wash(p, BLUE_PALE); else if (acc === "gold") c += wash(p, GOLD_PALE);
+        c += pen(closed(p), { s: s, w: 0.5 });
+        c += lattice(p, 2.6 * s, acc === "gold" ? GOLD_INK : acc === "blue" ? BLUE_INK : INK_MID, s);
+        return c + pen(hood, { s: s, w: 0.5 }) + pen(foot, { s: s, w: 0.35 });
+      });
     }
     if (kind === "twin") {
       w = R(4, 5.5) * s; h = w * 2;
-      for (var t = -1; t <= 1; t += 2) {
-        p = arch(cx + t * (w / 2 + 0.6 * s), yb, w, h, "round");
-        c += wash(p, acc === "blue" ? BLUE : OPEN());
-      }
-      c += pen(closed(arch(cx, yb + 0.5 * s, 2 * w + 3.5 * s, h + 3.5 * s, "round")).slice(0, -1), { s: s, w: 0.4 });
-      return c;
+      var left = arch(cx - w / 2 - 0.6 * s, yb, w, h, "round"), right = arch(cx + w / 2 + 0.6 * s, yb, w, h, "round");
+      var over = closed(arch(cx, yb + 0.5 * s, 2 * w + 3.5 * s, h + 3.5 * s, "round")).slice(0, -1);
+      return plan([left, right, over], function () {
+        return wash(left, acc === "blue" ? BLUE : OPEN()) + wash(right, acc === "blue" ? BLUE : OPEN()) + pen(over, { s: s, w: 0.4 });
+      });
     }
     // arched (round / pointed / horseshoe)
     var type = kind === "arch" ? pick(["round", "pointed", "horseshoe"]) : kind;
     w = R(5, 7.5) * s; h = w * R(1.6, 2.1);
     p = arch(cx, yb, w, h, type);
-    if (acc === "blue") c += wash(p, BLUE); else if (acc === "gold") c += wash(p, GOLD); else c += wash(p, OPEN());
-    if (chance(0.6)) c += pen(arch(cx, yb, w + 2.6 * s, h + 2.2 * s, type), { s: s, w: 0.4 });
-    if (chance(0.5)) c += pen([[cx - w / 2 - 1.6 * s, yb + 0.8 * s], [cx + w / 2 + 1.6 * s, yb + 0.8 * s]], { s: s, w: 0.4 });
-    return c;
+    var frame = chance(0.6) ? arch(cx, yb, w + 2.6 * s, h + 2.2 * s, type) : null;
+    var ledge = chance(0.5) ? [[cx - w / 2 - 1.6 * s, yb + 0.8 * s], [cx + w / 2 + 1.6 * s, yb + 0.8 * s]] : null;
+    return plan([p, frame || [], ledge || []], function () {
+      var c = wash(p, acc === "blue" ? BLUE : acc === "gold" ? GOLD : OPEN());
+      if (frame) c += pen(frame, { s: s, w: 0.4 });
+      if (ledge) c += pen(ledge, { s: s, w: 0.4 });
+      return c;
+    });
+  }
+  function windowAt(cx, yb, s, kind, acc) { return windowPlan(cx, yb, s, kind, acc).draw(); } // no wall check
+
+  // Decides a door's size and ornaments; .at(cx, yb) plans it at a place, .half is its half width there.
+  // A plain door has no frame or tile band, for walls too small for the full one.
+  function doorShape(s, acc, type, plain) {
+    var w = R(9, 13) * s, h = w * R(1.7, 2.1);
+    type = type || pick(["round", "horseshoe", "pointed", "horseshoe", "square"]);
+    var fw = w + R(4, 7) * s, fh = h + R(3, 6) * s;
+    var hasArch = !plain && type !== "square" && chance(0.75), hasRect = !plain && chance(0.45), hasTiles = !plain && chance(0.35);
+    function at(cx, yb) {
+      var p = type === "square" ? [[cx - w / 2, yb], [cx - w / 2, yb - h], [cx + w / 2, yb - h], [cx + w / 2, yb]] : arch(cx, yb, w, h, type);
+      var outer = hasArch ? arch(cx, yb, fw, fh, type) : null;
+      var square = hasRect ? closed(rect(cx - fw / 2 - 2 * s, yb - fh - 3 * s, cx + fw / 2 + 2 * s, yb)).slice(0, -1) : null;
+      var tiles = [], ty = yb - fh - 3 * s, n = hasTiles ? Math.floor((fw + 4 * s) / (2.6 * s)) : 0;
+      for (var k = 0; k < n; k += 2) tiles.push(rect(cx - fw / 2 - 2 * s + k * 2.6 * s, ty - 2.2 * s, cx - fw / 2 - 2 * s + (k + 1) * 2.6 * s, ty));
+      return plan([p, outer || [], square || []].concat(tiles), function () {
+        var c = wash(p, acc === "blue" ? BLUE : acc === "gold" ? GOLD : OPEN());
+        if (acc === "blue" || acc === "gold") {
+          c += pen(p, { s: s, w: 0.5, col: acc === "blue" ? BLUE_INK : GOLD_INK });
+          c += pen([[cx, yb - h * 0.78], [cx, yb]], { s: s, w: 0.3, col: acc === "blue" ? BLUE_INK : GOLD_INK, j: 0.1 });
+          // studs
+          for (var i = 0; i < 3; i++) c += wash(circ(cx - w * 0.22, yb - h * (0.25 + i * 0.18), 0.5 * s, 6), acc === "blue" ? "rgba(235,235,255,0.8)" : GOLD_INK);
+        }
+        if (outer) c += pen(outer, { s: s, w: 0.5 });
+        if (square) c += pen(square, { s: s, w: 0.45 });
+        for (var t = 0; t < tiles.length; t++) c += wash(tiles[t], acc === "gold" ? GOLD : BLUE);
+        return c;
+      });
+    }
+    var b = at(0, 0).box;
+    return { at: at, half: Math.max(-b[0], b[2]) };
   }
 
-  function doorAt(cx, yb, s, acc, type) {
-    var c = "", w = R(9, 13) * s, h = w * R(1.7, 2.1);
-    type = type || pick(["round", "horseshoe", "pointed", "horseshoe", "square"]);
-    var p = type === "square" ? [[cx - w / 2, yb], [cx - w / 2, yb - h], [cx + w / 2, yb - h], [cx + w / 2, yb]] : arch(cx, yb, w, h, type);
-    var col = acc === "blue" ? BLUE : acc === "gold" ? GOLD : OPEN();
-    c += wash(p, col);
-    if (acc === "blue" || acc === "gold") {
-      c += pen(p, { s: s, w: 0.5, col: acc === "blue" ? BLUE_INK : GOLD_INK });
-      c += pen([[cx, yb - h * 0.78], [cx, yb]], { s: s, w: 0.3, col: acc === "blue" ? BLUE_INK : GOLD_INK, j: 0.1 });
-      // studs
-      for (var i = 0; i < 3; i++) c += wash(circ(cx - w * 0.22, yb - h * (0.25 + i * 0.18), 0.5 * s, 6), acc === "blue" ? "rgba(235,235,255,0.8)" : GOLD_INK);
+  // ---------------- quarters ----------------
+  // A few slow noise fields over position and row decide the local taste, so neighbours resemble each other.
+  var QUARTER = 900; // units over which the taste changes
+  var STYLES = [[34, "flat"], [24, "stepped"], [14, "crenel"], [14, "raised"], [8, "bumps"]];
+  // main window kind, then the one a house may use in one of its columns
+  var FAMILIES = [["square", "grille"], ["arch", "twin"], ["slit", "square"], ["grille", "mashrabiya"], ["arch", "mashrabiya"], ["square", "mashrabiya"]];
+  function field(x, r, k) { // 0..1, the noise stretched to use the whole range
+    var n = Noise.noise(x / QUARTER + k * 17.3, r * 0.17 + k * 5.1);
+    return Math.max(0, Math.min(0.999, 0.5 + (n - 0.47) * 2.4));
+  }
+  // what one house likes: its quarter's taste, except for about one house in eight
+  function tasteAt(x, r) {
+    var own = chance(0.125);
+    function lean(k) { var u = field(x, r, k); return u * u * (3 - 2 * u); } // a quarter rather likes it or not
+    var blue = own ? 0.32 : 0.01 + 0.75 * lean(3), gold = own ? 0.15 : 0.01 + 0.23 * lean(4);
+    var style = wpick(STYLES), family = pick(FAMILIES), height = R(40, 105);
+    if (!own) {
+      var u = field(x, r, 1) * 94, i = 0, t = STYLES[0][0];
+      while (u > t) t += STYLES[++i][0];
+      if (chance(0.75)) style = STYLES[i][1];
+      if (chance(0.85)) family = FAMILIES[Math.floor(field(x, r, 2) * FAMILIES.length)];
+      height = (48 + 48 * field(x, r, 0)) * R(0.8, 1.2);
     }
-    // frame
-    var fw = w + R(4, 7) * s, fh = h + R(3, 6) * s;
-    if (type !== "square" && chance(0.75)) c += pen(arch(cx, yb, fw, fh, type), { s: s, w: 0.5 });
-    if (chance(0.45)) c += pen(closed(rect(cx - fw / 2 - 2 * s, yb - fh - 3 * s, cx + fw / 2 + 2 * s, yb)).slice(0, -1), { s: s, w: 0.45 });
-    if (chance(0.35)) { // tile surround band
-      var ty = yb - fh - 3 * s, n = Math.floor((fw + 4 * s) / (2.6 * s));
-      for (var k = 0; k < n; k++) if (k % 2 === 0) c += wash(rect(cx - fw / 2 - 2 * s + k * 2.6 * s, ty - 2.2 * s, cx - fw / 2 - 2 * s + (k + 1) * 2.6 * s, ty), acc === "gold" ? GOLD : BLUE);
-    }
-    return c;
+    return { style: style, family: family, height: height, acc: wpick([[1 - blue - gold, "none"], [blue, "blue"], [gold, "gold"]]) };
   }
 
   // ---------------- buildings ----------------
+  // how high the battlements of a roof line rise above it, plus a little, for whatever must hide them
+  function parapet(prof, yt, s) {
+    var up = yt - Math.min.apply(null, prof.map(function (q) { return q[1]; }));
+    return up > 0 ? up + s : 0;
+  }
+  // something standing on a roof that runs from x0 to x1 at height y (recorded for the checker)
+  function onRoof(part, svg, s, x0, x1, y, more) {
+    if (CHECK) CHECK.roofs.push(Object.assign({ part: part, svg: svg, s: s, x0: x0, x1: x1, y: y }, more));
+    return svg;
+  }
+  // a random centre between x0 and x1 for something 2*half wide, clear of [taken0, taken1]; null if no room
+  function freeSpot(x0, x1, taken, half) {
+    var lo = x0 + half, hi = x1 - half;
+    var spans = (taken ? [[lo, Math.min(hi, taken[0] - half)], [Math.max(lo, taken[1] + half), hi]] : [[lo, hi]]).filter(function (p) { return p[1] >= p[0]; });
+    if (!spans.length) return null;
+    var at = R(0, spans.reduce(function (t, p) { return t + p[1] - p[0]; }, 0));
+    for (var i = 0; i < spans.length - 1 && at > spans[i][1] - spans[i][0]; i++) at -= spans[i][1] - spans[i][0];
+    return spans[i][0] + at;
+  }
   function roofProfile(x0, x1, yt, s, style) {
     var w = x1 - x0, p = [], k;
     if (style === "stepped") {
@@ -614,44 +819,70 @@ var MEM;
     return [[x0, yt], [x1, yt]];
   }
 
-  function house(x0, yb, w, h, s, ctx) {
-    var c = "", x1 = x0 + w, yt = yb - h;
-    var style = wpick([[34, "flat"], [24, "stepped"], [14, "crenel"], [14, "raised"], [8, "bumps"]]);
+  // Steps from (sx0, yb) going dir, then a landing with a door on it. Returns "" when the wall has no room.
+  function stair(wall, sx0, yb, dir, steps, rise, shape, s) {
+    var stH = Math.min(5 * s, rise / steps), stW = stH * 1.15, st = [[sx0, yb]], solid = [], i;
+    for (i = 0; i < steps; i++) {
+      var lx = st[st.length - 1], nx = lx[0] + dir * stW;
+      st.push([lx[0], lx[1] - stH], [nx, lx[1] - stH]);
+      solid.push([Math.min(lx[0], nx), lx[1] - stH - 7 * s, Math.max(lx[0], nx), yb]); // step and handrail
+    }
+    var endp = st[st.length - 1], cx = endp[0] + dir * (shape.half + 2 * s), end = cx + dir * (shape.half + s);
+    var door = shape.at(cx, endp[1]);
+    solid.push([Math.min(endp[0], end), endp[1], Math.max(endp[0], end), yb]); // under the landing
+    for (i = 0; i < solid.length; i++) if (!wall.fits.apply(null, solid[i])) return "";
+    if (!wall.fits.apply(null, door.box)) return "";
+    var c = body(st.concat([[end, endp[1]], [end, yb]]));
+    c += pen(st.concat([[end, endp[1]]]), { s: s, w: 0.45 });
+    c += pen([[sx0, yb], [end, yb], [end, endp[1]]], { s: s, w: 0.4 });
+    c += pen([[sx0 + dir * s, yb - 7 * s], [endp[0] + dir, endp[1] - 6 * s]], { s: s, w: 0.35 });
+    c += wall.place(door);
+    for (i = 0; i < solid.length; i++) wall.block(solid[i]);
+    return c;
+  }
+
+  function house(x0, yb, w, h, s, taste, row) {
+    var c = "", x1 = x0 + w, yt = yb - h, bld = building("house", s);
+    var style = taste.style, acc = taste.acc;
+    if (bld) Object.assign(bld, { x: x0 + w / 2, row: row, style: style, acc: acc });
     var prof = roofProfile(x0, x1, yt, s, style);
     var outline = [[x0, yb + 3 * s]].concat(prof, [[x1, yb + 3 * s]]);
     c += body(outline);
     var extras = "";
     // rooftop parapet lip
     if (style === "flat" && chance(0.6)) extras += pen([[x0 - 1.5 * s, yt + 2.2 * s], [x1 + 1.5 * s, yt + 2.2 * s]], { s: s, w: 0.4 });
-    // facade
-    var acc = wpick([[5, "none"], [3, "blue"], [1.4, "gold"]]);
-    var kinds = [wpick([[4, "square"], [3, "arch"], [2, "slit"], [2, "grille"], [1.3, "twin"]]), wpick([[3, "square"], [2, "arch"], [1, "mashrabiya"], [1, "slit"]])];
+    // facade: the door first, then the outside stair, then windows, each only where the wall has room
+    var wall = wallOf(outline, s, bld);
+    // one house, one way of building: its arches share a shape, its shutters a colour
+    var arched = pick(["round", "pointed", "horseshoe"]);
+    var kinds = taste.family.map(function (k) { return k === "arch" ? arched : k; });
+    var winAcc = chance(0.45) ? (acc === "none" ? (chance(0.5) ? "open" : "none") : acc) : "none";
+    var blank = chance(0.07); // now and then a wall is almost blank
     var colW = 13 * s, flH = 20 * s;
     var ncol = Math.max(1, Math.floor((w - 4 * s) / colW)), nfl = Math.max(1, Math.floor((h - 6 * s) / flH));
     var doorCol = chance(0.65) ? RI(0, ncol - 1) : -1;
+    if (doorCol >= 0) {
+      var dx = x0 + (doorCol + 0.5) * w / ncol, dacc = chance(0.6) ? acc : "none";
+      extras += wall.place(doorShape(s, dacc).at(dx, yb)) || wall.place(doorShape(s * 0.7, dacc, null, true).at(dx, yb));
+    }
+    // outside stair up the wall, with a landing under its door
+    if (chance(0.13) && h > 35 * s && w > 30 * s) {
+      var left = chance(0.5), sx0 = left ? x0 + 2 * s : x1 - 2 * s, dir = left ? 1 : -1;
+      extras += stair(wall, sx0, yb, dir, RI(4, 7), h * 0.55, doorShape(s * 0.75, acc, "round"), s) ||
+        stair(wall, sx0, yb, dir, 3, h * 0.35, doorShape(s * 0.6, acc, "round", true), s);
+    }
+    var odd = ncol > 1 ? RI(0, ncol - 1) : -1; // the column with the other kind of window
     for (var f = 0; f < nfl; f++) {
       for (var k = 0; k < ncol; k++) {
-        var cx = x0 + (k + 0.5) * w / ncol, wy = yb - f * flH - 5 * s;
-        if (f === 0 && k === doorCol) { extras += doorAt(cx, yb, s, chance(0.6) ? acc : "none"); continue; }
-        if (f === 0 && Math.abs(k - doorCol) === 0) continue;
-        if (!chance(f === 0 ? 0.35 : 0.55)) continue;
-        if (wy - 14 * s < yt) continue;
-        var kind = kinds[(f + k) % 2 === 0 ? 0 : 1];
-        var a2 = kind === "mashrabiya" ? pick(["blue", "gold", "none"]) : chance(0.45) ? (acc === "none" ? (chance(0.5) ? "open" : "none") : acc) : "none";
-        extras += windowAt(cx, wy, s, kind, a2);
+        if (f === 0 && k === doorCol) continue;
+        if (!chance(blank ? 0.08 : f === 0 ? 0.35 : 0.75)) continue;
+        // columns line up, give or take the hand that built them; the ground floor has smaller windows
+        var cx = x0 + (k + 0.5) * w / ncol + R(-0.8, 0.8) * s, wy = yb - f * flH - 5 * s + R(-0.7, 0.7) * s;
+        var ws = f === 0 ? s * 0.75 : s;
+        var kind = k === odd && !(f === 0 && kinds[1] === "mashrabiya") ? kinds[1] : kinds[0];
+        var a2 = kind === "mashrabiya" ? acc : winAcc;
+        extras += wall.place(windowPlan(cx, wy, ws, kind, a2)) || wall.place(windowPlan(cx, wy, ws * 0.7, kind, a2));
       }
-    }
-    // outside stair up the wall
-    if (chance(0.13) && h > 35 * s && w > 30 * s) {
-      var left = chance(0.5), sx0 = left ? x0 + 2 * s : x1 - 2 * s, dir = left ? 1 : -1, steps = RI(4, 7), stH = Math.min(5 * s, (h * 0.55) / steps), stW = stH * 1.15;
-      var st = [[sx0, yb]];
-      for (var i = 0; i < steps; i++) { var lx = st[st.length - 1]; st.push([lx[0], lx[1] - stH], [lx[0] + dir * stW, lx[1] - stH]); }
-      var endp = st[st.length - 1];
-      extras += body(st.concat([[endp[0], yb]]));
-      extras += pen(st, { s: s, w: 0.45 });
-      extras += pen([[sx0, yb], [endp[0], yb], [endp[0], endp[1]]], { s: s, w: 0.4 });
-      extras += pen([[sx0 + dir * 1 * s, yb - 7 * s], [endp[0] + dir * 1, endp[1] - 6 * s]], { s: s, w: 0.35 });
-      extras += doorAt(endp[0] + dir * 6 * s, endp[1], s * 0.75, acc, "round");
     }
     // tile band under the roof
     if (chance(0.12) && style !== "stepped") {
@@ -670,24 +901,38 @@ var MEM;
       for (q = 1; q < 6; q++) {
         var cx2 = lx0 + (lx1 - lx0) * q / 6, cy2 = ly + Math.sin(Math.PI * q / 6) * 2.5 * s, cw = R(2.5, 4.5) * s, ch = R(3, 6) * s;
         var cl = rect(cx2 - cw / 2, cy2, cx2 + cw / 2, cy2 + ch), col = pick([BLUE, GOLD, WHITE, WHITE]);
-        extras += body(cl) + (col !== WHITE ? wash(cl, col) : "") + pen(closed(cl), { s: s, w: 0.25 });
+        extras += shape(cl, col !== WHITE ? col : null, closed(cl), { s: s, w: 0.25 });
       }
     }
     c += extras;
     c += pen(outline, { s: s, w: 0.75 });
     // rooftop dome / kiosk (separate bodies above the roof)
     var flatTop = style === "flat" || style === "crenel" || style === "bumps";
+    var hide = parapet(prof, yt, s), used = null; // used: the stretch of roof under a dome or room
     if (flatTop && chance(0.07)) {
-      var dw = Math.min(w * 0.45, R(14, 26) * s), dcx = x0 + w * R(0.3, 0.7);
-      c += dome(dcx, yt + 0.5, dw, s).c;
+      var dw = Math.min(w * 0.45, R(14, 26) * s), dcx = x0 + w * R(0.3, 0.7), d = dome(dcx, yt + 0.5, dw, s, { hide: hide, fill: acc === "none" ? null : acc });
+      c += onRoof("dome", d.c, s, x0, x1, yt, { hide: hide, height: d.drum });
+      used = [dcx - dw / 2, dcx + dw / 2];
     } else if (flatTop && chance(0.12)) {
-      var kw = Math.min(w * 0.4, R(10, 16) * s), kh = kw * R(0.6, 0.9), kx = x0 + w * R(0.15, 0.85) - kw / 2;
+      var kw = Math.min(w * 0.4, R(10, 16) * s), kh = kw * R(0.7, 1), kx = Math.max(x0 + s, Math.min(x1 - s - kw, x0 + w * R(0.15, 0.85) - kw / 2));
       var kp = [[kx, yt + 1], [kx, yt - kh], [kx + kw, yt - kh], [kx + kw, yt + 1]];
-      c += body(kp) + doorAt(kx + kw / 2, yt, s * 0.6, "none", "round") + pen(kp, { s: s, w: 0.6 });
-      if (chance(0.5)) c += dome(kx + kw / 2, yt - kh, kw * 0.8, s, { drum: 0 }).c;
+      var room = wallOf([[kx, yt + 3 * s], [kx, yt - kh], [kx + kw, yt - kh], [kx + kw, yt + 3 * s]], s, bld);
+      var hut = body(kp) + (room.place(doorShape(s * 0.6, "none", "round").at(kx + kw / 2, yt)) ||
+        room.place(doorShape(s * 0.42, "none", "round", true).at(kx + kw / 2, yt))) + pen(kp, { s: s, w: 0.6 });
+      c += onRoof("room", hut, s, x0, x1, yt, { hide: hide, height: kh });
+      if (chance(0.5)) c += onRoof("dome on a room", dome(kx + kw / 2, yt - kh, kw * 0.8, s, { drum: 0 }).c, s, kx, kx + kw, yt - kh);
+      used = [kx, kx + kw];
     }
-    if (flatTop && chance(0.07) && w > 30 * s) c += person(x0 + w * R(0.2, 0.8), yt, R(19, 23) * s, chance(0.5), { carry: chance(0.3) ? "jar" : "none" });
+    if (flatTop && chance(0.07) && w > 30 * s) {
+      var tall = R(19, 23) * s, px = freeSpot(x0, x1, used, 0.36 * tall); // 0.36: basket or robe, either way round
+      if (px != null) c += onRoof("person", person(px, yt, tall, chance(0.5), { carry: chance(0.3) ? "jar" : "none" }), s, x0, x1, yt, { used: used });
+    }
     return c;
+  }
+
+  function archway(cx, yb, fw, h, type, s) { // one arch of a mosque arcade, fw wide at the frame
+    var inner = arch(cx, yb, fw * 0.78, h, type), outer = arch(cx, yb, fw, h + 2.5 * s, type);
+    return plan([inner, outer], function () { return wash(inner, OPEN()) + pen(outer, { s: s, w: 0.45 }); });
   }
 
   function mosque(x0, yb, w, h, s) {
@@ -695,22 +940,29 @@ var MEM;
     var prof = roofProfile(x0, x1, yt, s, chance(0.6) ? "crenel" : "flat");
     var outline = [[x0, yb + 3 * s]].concat(prof, [[x1, yb + 3 * s]]);
     c += body(outline);
-    // arcade of arches
-    var n = Math.max(3, Math.floor(w / (11 * s))), aw = w / n, type = pick(["horseshoe", "pointed", "round"]);
+    // arcade of arches (a horseshoe is wider than its springing, hence the bulge)
+    var wall = wallOf(outline, s, building("mosque", s));
+    var n = Math.max(3, Math.floor(w / (11 * s))), aw = (w - 2 * s) / n, type = pick(["horseshoe", "pointed", "round"]);
+    var fw = Math.min(aw * 0.8, (aw - 1.8 * s) / (type === "horseshoe" ? 1.18 : 1));
     for (var i = 0; i < n; i++) {
-      var ax = x0 + (i + 0.5) * aw, ah = Math.min(h * 0.55, aw * 1.8);
-      c += wash(arch(ax, yb, aw * 0.62, ah, type), OPEN());
-      c += pen(arch(ax, yb, aw * 0.8, ah + 2.5 * s, type), { s: s, w: 0.45 });
+      var ax = x0 + s + (i + 0.5) * aw, ah = Math.min(h * 0.55, aw * 1.8);
+      c += wall.place(archway(ax, yb, fw, ah, type, s)) || wall.place(archway(ax, yb, fw * 0.75, ah * 0.75, type, s));
     }
     c += pen([[x0 + 1, yb - h * 0.62], [x1 - 1, yb - h * 0.62]], { s: s, w: 0.35 });
     c += pen(outline, { s: s, w: 0.75 });
     var fill = wpick([[5, "gold"], [3, "blue"], [2, "white"]]);
     var dw = Math.min(w * 0.6, R(34, 50) * s);
-    c += dome(cx, yt + 0.5, dw, s, { fill: fill, drum: R(6, 11) * s }).c;
+    var hide = parapet(prof, yt, s);
+    function roofDome(dcx, across, o) {
+      o.fill = fill; o.hide = hide;
+      var d = dome(dcx, yt + 0.5, across, s, o);
+      return onRoof("dome", d.c, s, x0, x1, yt, { hide: hide, height: d.drum });
+    }
+    c += roofDome(cx, dw, { drum: R(6, 11) * s });
     if (w > 60 * s && chance(0.45)) {
       var sw = dw * 0.4;
-      c += dome(x0 + w * 0.17, yt + 0.5, sw, s, { fill: fill, type: "half", drum: 2 * s }).c;
-      c += dome(x1 - w * 0.17, yt + 0.5, sw, s, { fill: fill, type: "half", drum: 2 * s }).c;
+      c += roofDome(x0 + w * 0.17, sw, { type: "half", drum: 2 * s });
+      c += roofDome(x1 - w * 0.17, sw, { type: "half", drum: 2 * s });
     }
     return c;
   }
@@ -729,7 +981,7 @@ var MEM;
         var ph = R(22, 32) * s;
         if (k % 3 === 2 && ph > 20 * s) {
           parts += pen(closed(rect(x0 + 2.5 * s, py - ph, x1 - 2.5 * s, py)).slice(0, -1), { s: s, w: 0.4 });
-          parts += lattice(x0 + 2.5 * s, py - ph, x1 - 2.5 * s, py, 3.2 * s, chance(0.5) ? GOLD_INK : INK_MID, s);
+          parts += lattice(rect(x0 + 2.5 * s, py - ph, x1 - 2.5 * s, py), 3.2 * s, chance(0.5) ? GOLD_INK : INK_MID, s);
         } else {
           parts += pen(arch(cx, py, mw * 0.62, ph * 0.85, pick(["horseshoe", "pointed"])), { s: s, w: 0.4 });
           parts += windowAt(cx, py - ph * 0.2, s * 0.8, k % 2 ? "slit" : "twin", chance(0.3) ? "blue" : "none");
@@ -739,7 +991,7 @@ var MEM;
       // decorative band near the top
       var band = rect(x0, yt + 4 * s, x1, yt + 12 * s);
       parts += wash(band, chance(0.6) ? GOLD_PALE : BLUE_PALE);
-      parts += lattice(x0, yt + 4 * s, x1, yt + 12 * s, 2.4 * s, GOLD_INK, s);
+      parts += lattice(band, 2.4 * s, GOLD_INK, s);
       parts += pen([[x0, yt + 12 * s], [x1, yt + 12 * s]], { s: s, w: 0.4 });
       c += parts;
       // merlons
@@ -779,7 +1031,7 @@ var MEM;
       // pencil cone
       var cw = wcur * 1.1, chh = cw * R(1.6, 2.4), cone = [[cx - cw / 2, y], [cx, y - chh], [cx + cw / 2, y]];
       var cf = chance(0.55) ? "gold" : "blue";
-      c += body(cone) + wash(cone, cf === "gold" ? GOLD : BLUE) + pen(cone, { s: s, w: 0.6, col: cf === "gold" ? GOLD_INK : BLUE_INK });
+      c += shape(cone, cf === "gold" ? GOLD : BLUE, cone, { s: s, w: 0.6, col: cf === "gold" ? GOLD_INK : BLUE_INK });
       c += finial(cx, y - chh, s, true);
     }
     return c;
@@ -803,18 +1055,47 @@ var MEM;
     c += pen(zz, { s: s, w: 0.4, col: GOLD_INK });
     c += pen([[t0 + 1, by0 - 1.5 * s], [t1 - 1, by0 - 1.5 * s]], { s: s, w: 0.35 });
     c += pen([[t0 + 1, by1 + 1.5 * s], [t1 - 1, by1 + 1.5 * s]], { s: s, w: 0.35 });
-    // windows
+    // door, then rows of windows; a row that does not fit between the sloping sides gets slits
+    var wall = wallOf(prof, s, building("kasbah", s)), door = "";
+    if (chance(0.5)) {
+      var dacc = pick(["blue", "gold", "none"]);
+      door = wall.place(doorShape(s * 1.1, dacc, "horseshoe").at(cx, yb)) || wall.place(doorShape(s * 0.8, dacc, "horseshoe", true).at(cx, yb));
+    }
     var rows = Math.floor((h - 30 * s) / (20 * s));
     for (var r = 0; r < rows; r++) {
       var wy = by1 + 18 * s + r * 20 * s, ww = wb - (wb - wt) * (1 - (wy - yt) / h);
-      var nw = r % 2 ? 2 : 3;
-      for (var k = 0; k < nw; k++) c += windowAt(cx + (k - (nw - 1) / 2) * ww / (nw + 0.5), wy, s, r === 0 ? "twin" : pick(["slit", "square", "grille"]), chance(0.3) ? "blue" : "none");
+      var nw = r % 2 ? 2 : 3, row = [], at = [], ok = true;
+      for (var k = 0; k < nw; k++) {
+        at.push(cx + (k - (nw - 1) / 2) * ww / (nw + 0.5));
+        row.push(windowPlan(at[k], wy, s, r === 0 ? "twin" : pick(["slit", "square", "grille"]), chance(0.3) ? "blue" : "none"));
+        // neighbours must be a margin apart, or the whole row falls back
+        if (!wall.fits.apply(null, row[k].box) || (k && row[k].box[0] - row[k - 1].box[2] < 1.5 * s)) ok = false;
+      }
+      for (k = 0; k < nw; k++) c += wall.place(ok ? row[k] : windowPlan(at[k], wy, s, "slit", "none"));
     }
-    if (chance(0.5)) c += doorAt(cx, yb, s * 1.1, pick(["blue", "gold", "none"]), "horseshoe");
+    c += door;
     c += pen(prof, { s: s, w: 0.8 });
     // a few vertical shade strokes on the right flank
-    c += hatch(cx + wt * 0.3, yt + 18 * s, cx + wb * 0.45, yb - 4 * s, 3.2 * s, s, INK_FAR);
+    c += hatch(cx + wt * 0.3, yt + 18 * s, cx + wb * 0.45, yb - 4 * s, prof, 3.2 * s, s, INK_FAR);
     return c;
+  }
+
+  function bay(cx, yb, w, h, screened, acc, s) { // one arch of a palace wing, with a lattice screen downstairs
+    var outer = arch(cx, yb, w + 4 * s, h + 3 * s, "pointed");
+    return plan([outer], function () {
+      var c = "", door = arch(cx, yb, w, h * 0.85, "pointed");
+      if (screened) c += wash(outer, acc === "gold" ? GOLD_PALE : BLUE_PALE) + lattice(outer, 2.4 * s, acc === "gold" ? GOLD_INK : BLUE_INK, s);
+      // the body keeps the lattice from showing through the see-through dark of the opening
+      return c + body(door, null) + wash(door, OPEN()) + pen(outer, { s: s, w: 0.45 });
+    });
+  }
+  function grandArch(cx, yb, w, h, acc, s) { // the tower's arch with its lattice panel
+    var outer = arch(cx, yb, w + 6 * s, h + 5 * s, "pointed");
+    return plan([outer], function () {
+      var door = arch(cx, yb, w * 0.55, h * 0.75, "pointed");
+      return wash(outer, acc === "gold" ? GOLD_PALE : BLUE_PALE) + lattice(outer, 3 * s, acc === "gold" ? GOLD_INK : BLUE_INK, s) +
+        body(door, null) + wash(door, OPEN()) + pen(outer, { s: s, w: 0.55 });
+    });
   }
 
   function palace(x0, yb, s) {
@@ -827,37 +1108,36 @@ var MEM;
     var accA = chance(0.6) ? "gold" : "blue";
     // main wing arches (avoid the tower)
     var mx0 = tx0 === x0 ? tx1 : x0, mx1 = tx0 === x0 ? x1 : tx0, mw = mx1 - mx0, n = Math.max(2, Math.floor(mw / (16 * s)));
+    var over0 = mx0 === x0 ? 2 * s : 0, over1 = mx1 === x1 ? 2 * s : 0; // rails overhang only the free end
+    var bld = building("palace", s), wing = wallOf([[mx0, yb + 3 * s], [mx0, yt], [mx1, yt], [mx1, yb + 3 * s]], s, bld), tower = wallOf(towP, s, bld);
     for (var fl = 0; fl < 2; fl++) {
       var fy = yb - fl * h * 0.5 - 3 * s;
       for (var i = 0; i < n; i++) {
         var ax = mx0 + (i + 0.5) * mw / n, aw = mw / n * 0.55, ah = h * 0.36;
-        var outer = arch(ax, fy, aw + 4 * s, ah + 3 * s, "pointed");
-        if (fl === 0) { c += wash(outer, accA === "gold" ? GOLD_PALE : BLUE_PALE); c += lattice(ax - aw / 2 - 2 * s, fy - ah, ax + aw / 2 + 2 * s, fy, 2.4 * s, accA === "gold" ? GOLD_INK : BLUE_INK, s); }
-        c += wash(arch(ax, fy, aw, ah * 0.85, "pointed"), OPEN());
-        c += pen(outer, { s: s, w: 0.45 });
+        c += wing.place(bay(ax, fy, aw, ah, fl === 0, accA, s)) || wing.place(bay(ax, fy, aw * 0.7, ah * 0.8, fl === 0, accA, s));
       }
       if (fl === 1) { // balcony rail
         var ry = yb - h * 0.5 - 1 * s, rail = [];
         for (var r = 0; r <= Math.floor(mw / (3 * s)); r++) { var rx = mx0 + r * 3 * s; rail.push(r % 2 ? [rx, ry - 6 * s] : [rx, ry], r % 2 ? [rx, ry] : [rx, ry - 6 * s]); }
         c += pen(rail, { s: s, w: 0.3, j: 0.1 });
-        c += pen([[mx0 - 2 * s, ry], [mx1 + 2 * s, ry]], { s: s, w: 0.55 });
-        c += pen([[mx0 - 2 * s, ry - 6 * s], [mx1 + 2 * s, ry - 6 * s]], { s: s, w: 0.45 });
+        c += pen([[mx0 - over0, ry], [mx1 + over1, ry]], { s: s, w: 0.55 });
+        c += pen([[mx0 - over0, ry - 6 * s], [mx1 + over1, ry - 6 * s]], { s: s, w: 0.45 });
       }
     }
     // parapet balustrade on top
     var bp = [], ny = Math.floor(w / (4 * s));
     for (var b = 0; b <= ny; b++) { var bx = x0 + b * w / ny; if (bx > tx0 && bx < tx1) continue; bp.push(pen([[bx, yt], [bx, yt - 4 * s]], { s: s, w: 0.3, j: 0.05 })); }
-    c += bp.join("") + pen([[x0, yt - 4 * s], [x1, yt - 4 * s]], { s: s, w: 0.45 });
+    c += bp.join("") + pen([[mx0, yt - 4 * s], [mx1, yt - 4 * s]], { s: s, w: 0.45 });
     // tower: grand arch with lattice panel, two windows above
     var gcx = (tx0 + tx1) / 2, gw = tw * 0.62, gh = th * 0.48;
-    var gOuter = arch(gcx, yb, gw + 6 * s, gh + 5 * s, "pointed");
-    c += wash(gOuter, accA === "gold" ? GOLD_PALE : BLUE_PALE);
-    c += lattice(gcx - gw / 2 - 3 * s, yb - gh - 5 * s, gcx + gw / 2 + 3 * s, yb, 3 * s, accA === "gold" ? GOLD_INK : BLUE_INK, s);
-    c += wash(arch(gcx, yb, gw * 0.55, gh * 0.75, "pointed"), OPEN());
-    c += pen(gOuter, { s: s, w: 0.55 });
+    c += tower.place(grandArch(gcx, yb, gw, gh, accA, s)) || tower.place(grandArch(gcx, yb, gw * 0.75, gh * 0.8, accA, s));
     c += pen([[tx0, yb - gh - 9 * s], [tx1, yb - gh - 9 * s]], { s: s, w: 0.4 });
-    for (var t = -1; t <= 1; t += 2) c += windowAt(gcx + t * tw * 0.22, tyt + th * 0.3, s * 1.1, "pointed", "none");
-    c += pen(mainP, { s: s, w: 0.8 }) + pen(towP, { s: s, w: 0.8 });
+    for (var t = -1; t <= 1; t += 2) {
+      var tx = gcx + t * tw * 0.22, ty = tyt + th * 0.3;
+      c += tower.place(windowPlan(tx, ty, s * 1.1, "pointed", "none")) || tower.place(windowPlan(tx, ty, s * 0.8, "pointed", "none"));
+    }
+    var wingLine = tx0 === x0 ? [[tx1, yt], [x1, yt], [x1, yb + 3 * s]] : [[x0, yb + 3 * s], [x0, yt], [tx0, yt]];
+    c += pen(wingLine, { s: s, w: 0.8 }) + pen(towP, { s: s, w: 0.8 });
     var tb = [];
     for (b = 0; b <= Math.floor(tw / (4 * s)); b++) tb.push(pen([[tx0 + b * 4 * s, tyt], [tx0 + b * 4 * s, tyt - 4 * s]], { s: s, w: 0.3, j: 0.05 }));
     c += tb.join("") + pen([[tx0 - 1, tyt - 4 * s], [tx1 + 1, tyt - 4 * s]], { s: s, w: 0.45 });
@@ -866,7 +1146,7 @@ var MEM;
 
   function palm(x, yb, s, o) {
     o = o || {};
-    var c = "", h = (o.h || R(70, 120)) * s, lean = R(-0.25, 0.25) * h, trunk = [];
+    var c = "", h = (o.h || R(70, 120)) * s, lean = (o.lean == null ? R(-0.2, 0.2) : o.lean) * h, trunk = [];
     for (var i = 0; i <= 10; i++) { var t = i / 10; trunk.push([x + lean * t * t, yb - h * t]); }
     var top = trunk[10];
     // trunk: two edges + ring ticks, one body
@@ -883,10 +1163,10 @@ var MEM;
     // fronds: drooping arcs with leaflets
     var nf = RI(6, 9), fr = "";
     for (var f = 0; f < nf; f++) {
-      var ang = -Math.PI / 2 + (f / (nf - 1) - 0.5) * Math.PI * 1.5 + R(-0.15, 0.15), L = R(24, 38) * s, droop = R(0.5, 1.2);
+      var ang = -Math.PI / 2 + (f / (nf - 1) - 0.5) * Math.PI * 1.5 + R(-0.15, 0.15), L = R(24, 38) * s, droop = 0.4 + (L / s - 24) / 14 * 0.8 + R(-0.1, 0.1); // long fronds hang more
       var pts = [];
       for (var k = 0; k <= 8; k++) {
-        var u = k / 8, a = ang + droop * u * u * Math.sign(Math.cos(ang) || 1);
+        var u = k / 8;
         pts.push([top[0] + Math.cos(ang) * L * u, top[1] + Math.sin(ang) * L * u + droop * L * 0.5 * u * u]);
       }
       var leaf = [];
@@ -904,6 +1184,15 @@ var MEM;
       for (var d = 0; d < RI(1, 3); d++) c += wash(circ(top[0] + R(-4, 4) * s, top[1] + R(2, 5) * s, R(1.5, 2.5) * s, 8), GOLD);
     }
     return c;
+  }
+
+  // Two to four palms of different heights; the wind bends all their trunks the same way.
+  function palmGroup(add, cx, yb, key, s, n, tall) {
+    var wind = chance(0.5) ? -1 : 1, bend = R(0.08, 0.2), sizes = [1, 0.72, 0.86, 0.6], first = RI(0, 3);
+    for (var i = 0; i < n; i++) {
+      var x = cx + ((i - (n - 1) / 2) * 13 + R(-3, 3)) * s;
+      add("palm", x, key + i * 0.01, palm(x, yb - R(0, 4) * s, s, { h: tall * sizes[(first + i) % 4], lean: wind * (bend + R(-0.03, 0.03)) }));
+    }
   }
 
   function shrub(x, yb, s) { // spiky desert agave
@@ -977,7 +1266,7 @@ var MEM;
     var head = kind === "hood" ? [[-0.08, hy + 0.08], [-0.085, hy - 0.02], [-0.04, hy - 0.11], [0.0, hy - 0.16], [0.06, hy - 0.08], [0.075, hy + 0.04]] : circ(0.01, hy, 0.07, 12);
     var col = wpick([[5, null], [2, BLUE], [1.2, GOLD]]);
     var R1 = P(robe), H1 = P(head);
-    c += body(R1.concat()) + body(H1);
+    c += body(R1) + body(H1);
     if (col) c += wash(R1, col);
     if (!o.sit) c += pen(P([[-0.09, 0.0], [-0.07, 0.03]]), { s: s, w: 0.4, j: 0.02, step: 1 }) + pen(P([[0.07, 0.0], [0.11, 0.03]]), { s: s, w: 0.4, j: 0.02, step: 1 });
     c += pen(R1.concat([R1[0]]), { s: s, w: 0.55, j: 0.12, step: 2.5 });
@@ -991,14 +1280,14 @@ var MEM;
     var extra = o.carry || wpick([[4, "none"], [1.5, "jar"], [1.2, "staff"], [1, "basket"]]);
     if (extra === "jar") {
       var J = P([[-0.05, hy - 0.08], [-0.08, hy - 0.16], [-0.06, hy - 0.24], [-0.025, hy - 0.26], [-0.025, hy - 0.29], [0.035, hy - 0.29], [0.035, hy - 0.26], [0.07, hy - 0.24], [0.09, hy - 0.16], [0.06, hy - 0.08]]);
-      c += body(J) + wash(J, pick([GOLD, GOLD_PALE, BLUE_PALE])) + pen(J.concat([J[0]]), { s: s, w: 0.4, j: 0.05, step: 1.5 });
+      c += shape(J, pick([GOLD, GOLD_PALE, BLUE_PALE]), J.concat([J[0]]), { s: s, w: 0.4, j: 0.05, step: 1.5 });
       c += pen(P([[0.08, -0.72], [0.12, -0.84], [0.07, hy - 0.12]]), { s: s, w: 0.4, j: 0.05, step: 1.5 });
     } else if (extra === "staff") {
       c += pen(P([[0.24, 0.02], [0.2, -0.95], [0.17, -1.0]]), { s: s, w: 0.45, j: 0.05, step: 3 });
       c += pen(P([[0.08, -0.7], [0.16, -0.58], [0.21, -0.6]]), { s: s, w: 0.4, j: 0.05, step: 1.5 });
     } else if (extra === "basket") {
       var Bk = P([[0.12, -0.42], [0.14, -0.3], [0.32, -0.3], [0.34, -0.42]]);
-      c += body(Bk) + wash(Bk, GOLD_PALE) + pen(Bk.concat([Bk[0]]), { s: s, w: 0.4, j: 0.05, step: 1.5 });
+      c += shape(Bk, GOLD_PALE, Bk.concat([Bk[0]]), { s: s, w: 0.4, j: 0.05, step: 1.5 });
       c += pen(P([[0.08, -0.7], [0.15, -0.55], [0.2, -0.43]]), { s: s, w: 0.4, j: 0.05, step: 1.5 });
     } else {
       c += pen(P([[0.08, -0.7], [0.12, -0.5], [0.1, -0.38]]), { s: s, w: 0.4, j: 0.05, step: 1.5 });
@@ -1129,6 +1418,7 @@ var MEM;
     var co = [];
     for (var y = yt + 9; y < VIEW_H; y += 9) co.push(pen([[x0 + 2, y + R(-1, 1)], [x1 - 2, y + R(-1, 1)]], { w: 0.22, col: INK_FAR, j: 0.4 }));
     c += co.join("");
+    c += pen(out, { w: 0.85 }); // the whole wall first, so the gate tower stands in front of it
     if (gx != null) { // gate bastion with a big horseshoe arch and blue tile surround
       var gw = 70, gt = yt - 22, gp = roofProfile(gx - gw / 2, gx + gw / 2, gt, 1, "crenel");
       var go = [[gx - gw / 2, yb]].concat(gp, [[gx + gw / 2, yb]]);
@@ -1136,7 +1426,7 @@ var MEM;
       var ao = arch(gx, VIEW_H + 4, 38, 52, "horseshoe");
       var surround = rect(gx - 27, VIEW_H + 4 - 66, gx + 27, VIEW_H + 4);
       c += wash(surround, BLUE_PALE);
-      c += lattice(surround[0][0], surround[0][1], surround[1][0], surround[2][1], 4, BLUE_INK, 1);
+      c += lattice(surround, 4, BLUE_INK, 1);
       c += body(scaleAbout(ao, gx, VIEW_H + 4, 1.12).concat([[gx + 22, VIEW_H + 4]]));
       c += wash(scaleAbout(ao, gx, VIEW_H + 4, 1.12), GOLD_PALE);
       c += wash(ao, INK_FILL);
@@ -1144,8 +1434,7 @@ var MEM;
       c += pen(closed(surround).slice(0, -1), { w: 0.5 });
       c += pen(go, { w: 0.85 });
     }
-    c += pen(out, { w: 0.85 });
-    return c;
+    return { c: c, gate: gx };
   }
 
   // ---------------- planner ----------------
@@ -1155,11 +1444,26 @@ var MEM;
     return Math.max(0, Math.min(1, (n - 0.3) * 3)) * (NROWS - 1) * ROW_DY;
   }
   var PLAN;
-  function resetPlan() { PLAN = { cursor: [], lastCaravan: -1e9, lastMinaret: -1e9, lastPalace: -1e9, lastSky: -1e9, wallTo: -1e9 }; }
+  function resetPlan() { PLAN = { cursor: [], lastCaravan: -1e9, lastMinaret: -1e9, lastPalace: -1e9, lastSky: -1e9, wallTo: -1e9, figures: [] }; }
   resetPlan();
+
+  // Reserves the ground a walking figure or caravan covers; false if someone already stands there.
+  function standing(svg, yb) {
+    var a = 1e9, b = -1e9, re = /[ ']([-\d.]+),/g, m;
+    while ((m = re.exec(svg))) { a = Math.min(a, +m[1]); b = Math.max(b, +m[1]); }
+    for (var i = 0; i < PLAN.figures.length; i++) {
+      var f = PLAN.figures[i]; // feet 40 or more apart are at different depths
+      if (a < f.x1 && b > f.x0 && Math.abs(yb - f.y) < 40) return false;
+    }
+    var fig = { x0: a, x1: b, y: yb };
+    PLAN.figures.push(fig);
+    if (CHECK) CHECK.figures.push(fig);
+    return true;
+  }
 
   function planChunk(xmin, xmax, add) {
     var r, x;
+    PLAN.figures = PLAN.figures.filter(function (f) { return f.x1 > xmin - 800; });
     // sky + distance
     add("mountains", xmin, -3000, mountains(xmin, xmax));
     add("farcity", xmin, -2500, farCity(xmin, xmax));
@@ -1175,20 +1479,31 @@ var MEM;
     if (hMid < 3 * ROW_DY) {
       add("dunes", xmin, 520, dunes(xmin, xmax, 610 - R(0, 30), 21.3 + xmin * 0.001));
       for (x = xmin + R(0, 120); x < xmax; x += R(90, 260)) add("shrub", x, 640, shrub(x, R(630, 690), 1));
-      if (chance(0.35)) { var dy = R(585, 620); add("caravan", xmin, 560, caravan(xmin + R(60, 450), dy, R(26, 34))); }
+      if (chance(0.35)) {
+        var dy = R(585, 620), far = caravan(xmin + R(60, 450), dy, R(26, 34));
+        if (standing(far, dy)) add("caravan", xmin, 560, far);
+      }
     }
     // rows of buildings, back to front
     for (r = NROWS - 1; r >= 0; r--) {
+      setRow(r);
       var yb = GROUND - r * ROW_DY, s = SCALE * (0.8 + 0.34 * (yb - (GROUND - (NROWS - 1) * ROW_DY)) / ((NROWS - 1) * ROW_DY));
       x = PLAN.cursor[r] == null ? xmin - R(0, 40) : PLAN.cursor[r];
       while (x < xmax) {
         var w = R(36, 92) * s, cx = x + w / 2, need = GROUND - yb;
         var key = yb + R(-3, 3);
         if (cityH(cx) < need) { // beyond the hill: occasional palms or a lone house on the slope
-          if (r <= 2 && chance(0.12)) add("palm", cx, key, palm(cx, yb - R(0, 20), s));
+          if (need - cityH(cx) < ROW_DY && chance(0.22)) { // the last low houses, out on their own
+            var ow = w * 0.7;
+            add("house", x + ow / 2, key, house(x, yb, ow, R(30, 44) * s, s, tasteAt(x + ow / 2, r), r));
+          } else if (r <= 2 && (cityH(cx - 220) >= need || cityH(cx + 220) >= need)) { // the city edge
+            if (chance(0.13)) palmGroup(add, cx, yb - R(0, 20), key, s, RI(2, 3), R(85, 120));
+          } else if (r <= 2 && chance(0.04)) add("palm", cx, key, palm(cx, yb - R(0, 20), s));
           x += w + R(10, 60) * s;
           continue;
         }
+        // 0 well inside the city .. 1 at its edge, where buildings get lower and further apart
+        var edge = Math.max(0, Math.min(1, 1 - (cityH(cx) - need) / (2 * ROW_DY)));
         var top = r >= 1 && cityH(cx) - need < ROW_DY * 1.2; // on the skyline
         var roll = Math.random();
         if (cx - PLAN.lastMinaret > 650 && r >= 2 && roll < 0.08) {
@@ -1197,32 +1512,46 @@ var MEM;
           x += R(16, 24) * s + 2;
           continue;
         }
-        if (roll < 0.065) { add("mosque", cx, key, mosque(x, yb, Math.max(w, 70 * s), R(30, 50) * s, s)); x += Math.max(w, 70 * s) + R(0, 4) * s; continue; }
+        if (roll < 0.065) { // a mosque stands a little apart, often with palms or an open spot beside it
+          var mx = x + R(7, 14) * s, mw = Math.max(w, 70 * s);
+          add("mosque", mx + mw / 2, key, mosque(mx, yb, mw, R(30, 50) * s, s));
+          x = mx + mw;
+          if (chance(0.55)) { palmGroup(add, x + 17 * s, yb - 4 * s, key - 6, s, RI(2, 3), R(75, 110)); x += R(30, 40) * s; }
+          else x += R(14, 34) * s;
+          continue;
+        }
         if ((top || r >= 6) && roll < 0.12) { var kw = R(30, 46) * s; add("kasbah", x + kw / 2, key, kasbah(x + kw / 2, yb, s)); x += kw + R(0, 5) * s; continue; }
         if (r <= 3 && cx - PLAN.lastPalace > 900 && roll < 0.16) { PLAN.lastPalace = cx; var pal = palace(x, yb, s); add("palace", cx, key, pal.c); x += pal.w + R(2, 8) * s; continue; }
-        if (roll < 0.2 && r <= 5) { add("palm", cx, key - 6, palm(cx, yb - R(4, 14) * s, s)); x += R(10, 22) * s; continue; }
-        var h = R(40, 105) * s * (top ? 0.9 : 1);
-        add("house", cx, key, house(x, yb, w, h, s));
-        x += w + R(-3, 4) * s;
+        if (roll >= 0.16 && roll < 0.175 && r <= 5) { add("palm", cx, key - 6, palm(cx, yb - R(4, 14) * s, s)); x += R(10, 22) * s; continue; }
+        var taste = tasteAt(cx, r), h = Math.max(30, taste.height * (1 - 0.4 * edge)) * s;
+        add("house", cx, key, house(x, yb, w, h, s, taste, r));
+        x += w + (R(-3, 4) + edge * edge * R(0, 40)) * s;
       }
       PLAN.cursor[r] = x;
     }
+    setRow(0);
     // foreground: city wall with a gate, or desert palms
     if (xmin > PLAN.wallTo && cityH((xmin + xmax) / 2) > 2 * ROW_DY && chance(0.3)) {
       var wl = R(350, 750);
       PLAN.wallTo = xmin + wl;
-      add("wall", xmin, 760, wallGate(xmin + R(0, 100), xmin + wl, 1));
+      var wall = wallGate(xmin + R(0, 100), xmin + wl, 1);
+      add("wall", xmin, 760, wall.c);
+      if (wall.gate != null) palmGroup(add, wall.gate + (chance(0.5) ? -100 : 100), R(708, 714), 765, 1.1, RI(2, 3), R(100, 140));
     }
     // people and camels walking along the front
     if (xmin - PLAN.lastCaravan > 700 && chance(hMid < 3 * ROW_DY ? 0.6 : 0.3)) {
-      PLAN.lastCaravan = xmin;
-      add("caravan", xmin, 800, caravan(xmin + R(100, 420), R(694, 699), R(56, 66)));
+      var cy = R(694, 699), train = caravan(xmin + R(100, 420), cy, R(56, 66));
+      if (standing(train, cy)) { PLAN.lastCaravan = xmin; add("caravan", xmin, 800, train); }
     } else {
-      for (var pi = 0; pi < RI(0, 3); pi++) { var ppx2 = xmin + R(20, 490); add("people", ppx2, 790 + pi, person(ppx2, R(690, 699), R(29, 34), chance(0.5))); }
+      for (var pi = 0; pi < RI(0, 3); pi++) {
+        var ppx2 = xmin + R(20, 490), py2 = R(690, 699), walker = person(ppx2, py2, R(29, 34), chance(0.5));
+        if (standing(walker, py2)) add("people", ppx2, 790 + pi, walker);
+      }
     }
-    if (hMid < 3 * ROW_DY && chance(0.6)) {
-      var px = xmin + R(40, 470), n = RI(1, 4);
-      for (var i = 0; i < n; i++) { var ppx = px + R(-50, 50); add("palm", ppx, 740 + i, palm(ppx, R(690, 715), 1.25, { h: R(120, 220) })); }
+    if (hMid < 3 * ROW_DY && chance(0.55)) { // desert palms in front, mostly in groups
+      var px = xmin + R(40, 470);
+      if (chance(0.8)) palmGroup(add, px, R(695, 712), 740, 1.25, RI(2, 4), R(150, 220));
+      else add("palm", px, 740, palm(px, R(690, 715), 1.25, { h: R(120, 220) }));
     }
   }
 
@@ -1231,7 +1560,7 @@ var MEM;
   function chunkloader(xmin, xmax) {
     function add(tag, x, y, canv) {
       if (!canv) return;
-      if (canv.indexOf("NaN") >= 0) canv = canv.replace(/NaN/g, -1000);
+      if (canv.indexOf("NaN") >= 0) { if (CHECK) CHECK.nan++; canv = canv.replace(/NaN/g, -1000); }
       var nch = { tag: tag, x: x, y: y, canv: canv }, C = MEM.chunks;
       var j = C.length;
       while (j > 0 && C[j - 1].y > y) j--;

@@ -53,4 +53,5 @@ Hand-offs happen through labels on the issue/PR: `status/ready` → `status/clai
 ## Useful commands
 - `./build.sh` – assemble `build/` into `index.html`
 - `node tools/preview.js SEED WIDTH out.svg` – raw generator output for one seed
+- `node tools/check-city.js` – windows and doors sit inside their walls and do not overlap (also run by the smoke test)
 - `node tools/smoke.mjs index.html 12` – the CI smoke test (needs `playwright-core`)

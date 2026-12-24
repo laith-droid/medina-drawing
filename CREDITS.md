@@ -9,6 +9,9 @@ It stands on the following open-source work:
   the end of `index.html`.
 - **[swarm-cursors](https://github.com/DhvanilPatel/swarm-cursors)** by Dhvanil Patel and Joel Califa's **Swarm**:
   the idea of a swarm of cursors drawing together. No code from them is used.
+- **[OKLab](https://bottosson.github.io/posts/oklab/)** by Björn Ottosson (public domain / MIT): the colour
+  conversion used to fade the far rows towards the paper (`build/medina-lib.js`). The idea of mixing colours in
+  OKLab came from [chroma.js](https://github.com/gka/chroma.js); no code from it is used.
 
 The medina generator (`build/medina-lib.js`) and the brush engine (`build/parse.js`, `build/vis.js`,
 `build/app.js`) were written for this project.
